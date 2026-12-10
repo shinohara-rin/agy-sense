@@ -12,7 +12,8 @@ views/
 *.jsonl
 *.log
 
-# Compiled binaries & macOS artifacts
+# Compiled binaries, app bundles & macOS artifacts
+/AgySense.app/
 /agy-ptt
 /agy-screen
 .DS_Store

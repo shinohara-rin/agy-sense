@@ -2,12 +2,21 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+APP_BUNDLE="${ROOT}/AgySense.app"
+MACOS_DIR="${APP_BUNDLE}/Contents/MacOS"
 BIN_DIR="${HOME}/.local/bin"
-mkdir -p "${BIN_DIR}"
+
+mkdir -p "${MACOS_DIR}" "${BIN_DIR}"
+cp "${ROOT}/app/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+
+echo "Building AgySense menu-bar supervisor..."
+swiftc -O -target arm64-apple-macos14.0 "${ROOT}/app/AgySenseApp.swift" \
+  -o "${MACOS_DIR}/AgySense" \
+  -framework AppKit
 
 echo "Building agy-ptt..."
 swiftc -O -target arm64-apple-macos14.0 "${ROOT}/audio/main.swift" \
-  -o "${ROOT}/agy-ptt" \
+  -o "${MACOS_DIR}/agy-ptt" \
   -framework AVFoundation \
   -framework AppKit \
   -framework CoreGraphics \
@@ -16,7 +25,7 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/audio/main.swift" \
 
 echo "Building agy-screen..."
 swiftc -O -target arm64-apple-macos14.0 "${ROOT}/screen/main.swift" \
-  -o "${ROOT}/agy-screen" \
+  -o "${MACOS_DIR}/agy-screen" \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
@@ -25,9 +34,15 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/screen/main.swift" \
   -framework ScreenCaptureKit \
   -framework UniformTypeIdentifiers
 
-ln -sf "${ROOT}/agy-ptt" "${BIN_DIR}/agy-ptt"
-ln -sf "${ROOT}/agy-screen" "${BIN_DIR}/agy-screen"
+codesign --force --deep --sign - "${APP_BUNDLE}" 2>/dev/null || true
 
-echo "Installed:"
-echo "  ${BIN_DIR}/agy-ptt -> ${ROOT}/agy-ptt"
-echo "  ${BIN_DIR}/agy-screen -> ${ROOT}/agy-screen"
+ln -sf "${MACOS_DIR}/agy-ptt" "${BIN_DIR}/agy-ptt"
+ln -sf "${MACOS_DIR}/agy-screen" "${BIN_DIR}/agy-screen"
+
+echo ""
+echo "Built: ${APP_BUNDLE}"
+echo "CLI symlinks:"
+echo "  ${BIN_DIR}/agy-ptt    -> ${MACOS_DIR}/agy-ptt"
+echo "  ${BIN_DIR}/agy-screen -> ${MACOS_DIR}/agy-screen"
+echo ""
+echo "Launch with: open \"${APP_BUNDLE}\""

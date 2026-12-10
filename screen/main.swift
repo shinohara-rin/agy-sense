@@ -200,7 +200,7 @@ func captureFrontmostAX() -> AXSnapshot {
     )
 }
 
-func dumpAXTree(maxLines: Int = 80, maxDepth: Int = 6) {
+func dumpAXTree(maxLines: Int = 120, maxDepth: Int = 16) {
     let snap = captureFrontmostAX()
     print("App:     \(snap.app) (\(snap.bundleId))")
     print("Window:  \(snap.window)")
@@ -215,25 +215,33 @@ func dumpAXTree(maxLines: Int = 80, maxDepth: Int = 6) {
         return
     }
     let appElem = AXUIElementCreateApplication(pid)
+    // Wake Chromium/Electron lazy Accessibility DOM tree on-demand for this dump
+    AXUIElementSetAttributeValue(appElem, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    usleep(80_000)
+
     guard let win = axElement(appElem, kAXFocusedWindowAttribute as String) else {
         print("(No focused window)")
         return
     }
 
     var lines: [String] = []
+    var seen = Set<String>()
     func walk(_ elem: AXUIElement, depth: Int) {
         if lines.count >= maxLines || depth > maxDepth { return }
         let role = axString(elem, kAXRoleAttribute as String) ?? ""
         let title = axString(elem, kAXTitleAttribute as String) ?? ""
         let val = axString(elem, kAXValueAttribute as String) ?? ""
         let desc = axString(elem, kAXDescriptionAttribute as String) ?? ""
-        let text = cleanSnippet([title, desc, val].filter { !$0.isEmpty }.joined(separator: " — "), limit: 140)
-        if !text.isEmpty {
-            let indent = String(repeating: "  ", count: depth)
-            lines.append("\(indent)[\(role.replacingOccurrences(of: "AX", with: ""))] \(text)")
+        let text = cleanSnippet([title, desc, val].filter { !$0.isEmpty }.joined(separator: " — "), limit: 180)
+        let shortRole = role.replacingOccurrences(of: "AX", with: "")
+        if !text.isEmpty && !seen.contains(text) {
+            seen.insert(text)
+            let indent = String(repeating: " ", count: min(depth, 10))
+            lines.append("\(indent)[\(shortRole)] \(text)")
         }
         let kids = axChildren(elem)
-        for child in kids.prefix(40) {
+        for child in kids.prefix(60) {
             if lines.count >= maxLines { break }
             walk(child, depth: depth + 1)
         }
@@ -529,6 +537,32 @@ var globalSilent = false
 // 96 = standard F5 (or Fn+F5), 176 = Apple Silicon MacBook physical F5 (Mic/Dictation key when fnState=0)
 let kToggleKeyCodes: Set<Int64> = [96, 176]
 
+func togglePrivacyPause() {
+    let nextPaused = !isPaused()
+    setPaused(nextPaused)
+    globalOverlay.setVisible(nextPaused)
+    if nextPaused {
+        playSound("Basso", silent: globalSilent)
+        print("⏸️  [F5] Privacy pause ON — screen capture paused (edge glow ON)")
+    } else {
+        playSound("Tink", silent: globalSilent)
+        print("▶️  [F5] Privacy pause OFF — screen capture resumed (edge glow OFF)")
+    }
+    fflush(stdout)
+}
+
+var globalSigUsr1Source: DispatchSourceSignal?
+
+func installToggleSignalHandler() {
+    signal(SIGUSR1, SIG_IGN)
+    let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+    src.setEventHandler {
+        togglePrivacyPause()
+    }
+    src.resume()
+    globalSigUsr1Source = src
+}
+
 func toggleTapCallback(
     proxy: CGEventTapProxy,
     type: CGEventType,
@@ -545,17 +579,7 @@ func toggleTapCallback(
             if type == .keyDown {
                 let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
                 if !isRepeat {
-                    let nextPaused = !isPaused()
-                    setPaused(nextPaused)
-                    globalOverlay.setVisible(nextPaused)
-                    if nextPaused {
-                        playSound("Basso", silent: globalSilent)
-                        print("⏸️  [F5] Privacy pause ON — screen capture paused (edge glow ON)")
-                    } else {
-                        playSound("Tink", silent: globalSilent)
-                        print("▶️  [F5] Privacy pause OFF — screen capture resumed (edge glow OFF)")
-                    }
-                    fflush(stdout)
+                    togglePrivacyPause()
                 }
             }
             // Swallow both keyDown and keyUp so macOS Dictation does not trigger
@@ -610,6 +634,7 @@ func runRingDaemon(config: Config) {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     installF5ToggleTap(silent: config.silent)
+    installToggleSignalHandler()
 
     print("🖥️  agy-screen (rolling screen + AX ring buffer)")
     print("   Rate:     \(config.fps) fps (change-gated diff >= \(config.diffThreshold))")

@@ -6,23 +6,20 @@ Built around the **Bitter Lesson** for multimodal harnesses: instead of heavy OC
 
 ## Components
 
-| Component | Binary | Footprint | What it does |
+| Component | Artifact | Footprint | What it does |
 |---|---|---|---|
-| `audio/` | `agy-ptt` | ~11 MB RAM, <0.5% CPU | Continuous 10-min 16kHz mono PCM ring buffer (~19 MB on disk). Tap `Right ⌘` (`<0.4s`) as Voice Enter or hold (`≥0.4s`) for PTT; random-access `--timeline`, `--slice`, `--expand`. |
-| `screen/` | `agy-screen` | ~12 MB RAM, ~0% CPU | Change-gated `ScreenCaptureKit` + `AXUIElement` ring buffer (~10 min). Press `F5` for zero-CPU click-through cyan edge-glow privacy pause. Grep-friendly `activity.log`, adaptive `--overview` mosaic contact sheet, exact `--frame --at <ts>`, and lazy on-demand `--sync-video`. |
+| `app/` | `AgySense.app` | Menu-bar only (`LSUIElement`) | Headless singleton supervisor that owns one global `agy-ptt` + `agy-screen` daemon inside a single macOS `.app` bundle for clean one-time TCC permissions across all sessions. |
+| `audio/` | `agy-ptt` | ~10 MB RAM, <0.5% CPU | Continuous 10-min 16kHz mono PCM ring buffer (~19 MB on disk). Tap `Right ⌘` (`<0.4s`) as Voice Enter or hold (`≥0.4s`) for PTT; random-access `--timeline`, `--thumbnail`, `--slice`, `--expand`. |
+| `screen/` | `agy-screen` | ~12 MB RAM, ~0% CPU | Change-gated `ScreenCaptureKit` + `AXUIElement` ring buffer (~10 min). Press `F5` for zero-CPU click-through cyan edge-glow privacy pause. Grep-friendly `activity.log`, deep-DOM `--ax`, adaptive `--overview` mosaic, exact `--frame --at <ts>`, and lazy `--sync-video`. |
 
 ## Quick Start
 
 ```bash
 ./build.sh
+open ./AgySense.app
 ```
 
-Start both daemons:
-
-```bash
-agy-ptt --ring
-agy-screen --ring
-```
+`AgySense.app` appears only in the macOS menu bar (no Dock icon, no windows) and supervises both ring buffers globally. Every terminal or AI agent session simply calls the stateless CLI commands (`agy-ptt` / `agy-screen`).
 
 ### Audio primitives (`agy-ptt`)
 
