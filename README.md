@@ -71,6 +71,7 @@ grep -i slack ~/Desktop/agy-screen/activity.log | tail -n 10
 ## Roadmap
 
 - **`AgySense.app` (Menu-Bar Singleton Daemon)**: Package both audio + screen/AX ring buffers into a single `LSUIElement` macOS menu-bar app (status bar icon only, no GUI) with one-time macOS TCC permissions, leaving all CLIs (`agy-ptt`, `agy-screen`, `agy-sense`) as pure stateless clients across all agent sessions.
+- **Forgetting-Curve Compaction (Temporal + Spatial Mipmap)**: Record recent working memory (last 5–10m) at high FPS + full resolution + every click/selection keyframe, then progressively thin low-salience frames and downscale resolution (`1440px → 960px → 480px`) as history ages from minutes to hours/days.
 - **Voice-Triggered Cue (No-Hotkey Mode)**: Pair the VAD gate with a lightweight single-token native audio decision model (e.g., `PolyAI/Dialog-DCN-1-E4B` 4-bit or `Qwen-Audio-Jev-0.8B`) to detect *"addressed to AI + end-of-turn"* directly from prosody, keeping physical `Right ⌘` as deterministic fallback.
 - **Incremental Thumbnail Cache**: Cache per-episode ASR thumbnails so repeated `--thumbnail` queries return in `<0.1s`.
 - **Unified Agent Skill**: Ship a single `agy-sense` skill exposing audio, screen, `activity.log` grep, and `--sync-video` to any conversation.

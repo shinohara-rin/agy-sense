@@ -33,8 +33,9 @@ def main() -> None:
         print("{}")
         return
 
+    managed_by_app = is_running(r"AgySense\.app/Contents/MacOS/AgySense")
     privacy_paused = os.path.exists("/tmp/agy-screen-paused")
-    need_daemon = (not privacy_paused) and (not is_running(r"agy-ptt --(ring|daemon)"))
+    need_daemon = (not managed_by_app) and (not privacy_paused) and (not is_running(r"agy-ptt --(ring|daemon)"))
     need_watcher = not is_running(f"agy-ptt --wait-next --session {conv_id}")
 
     if not need_daemon and not need_watcher:

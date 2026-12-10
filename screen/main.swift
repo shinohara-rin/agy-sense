@@ -30,7 +30,7 @@ struct Config {
     var eventsPath: String = ""
     var activityLogPath: String = ""
     var outDir: String = ""
-    var fps: Double = 0.5
+    var fps: Double = 1.0
     var chunkSeconds: Double = 60.0
     var ringMinutes: Int = 180
     var maxDiskMB: Int = 500
@@ -67,6 +67,7 @@ struct ScreenEvent: Codable {
     let focusedRole: String
     let focusedText: String
     let diff: Double
+    let trigger: String?      // "poll", "click", "app"
 }
 
 func isProcessAlive(_ pid: Int32) -> Bool {
@@ -730,6 +731,8 @@ var globalToggleTap: CFMachPort?
 var globalSilent = false
 var globalCurrentWriter: HEVCChunkWriter?
 let globalWriterLock = NSLock()
+let globalInteractionLock = NSLock()
+var globalPendingInteractionTs: Double? = nil
 let kToggleKeyCodes: Set<Int64> = [96, 176]
 
 func finalizeActiveWriter() {
@@ -809,6 +812,14 @@ func toggleTapCallback(
         if let tap = globalToggleTap { CGEvent.tapEnable(tap: tap, enable: true) }
         return Unmanaged.passUnretained(event)
     }
+    if type == .leftMouseUp {
+        // Record interaction cue (click or end of drag-to-select) so capture loop grabs an immediate keyframe
+        let now = Date().timeIntervalSince1970
+        globalInteractionLock.withLock {
+            globalPendingInteractionTs = now
+        }
+        return Unmanaged.passUnretained(event)
+    }
     if type == .keyDown || type == .keyUp {
         let kc = event.getIntegerValueField(.keyboardEventKeycode)
         if kToggleKeyCodes.contains(kc) {
@@ -826,6 +837,7 @@ func installF5ToggleTap(silent: Bool) {
     globalSilent = silent
     let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         | CGEventMask(1 << CGEventType.keyUp.rawValue)
+        | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
     let tap = CGEvent.tapCreate(
         tap: .cgSessionEventTap,
         place: .headInsertEventTap,
@@ -875,7 +887,7 @@ func runRingDaemon(config: Config) {
     print("   Privacy:  Press [F5] anytime to pause/resume mic + screen\n")
     fflush(stdout)
 
-    let intervalNs = UInt64((1.0 / max(config.fps, 0.1)) * 1_000_000_000)
+    let pollInterval = 1.0 / max(config.fps, 0.1)
     let latestTmp = (config.ringDir as NSString).appendingPathComponent(".latest.tmp.jpg")
     let latestDst = (config.ringDir as NSString).appendingPathComponent("latest.jpg")
 
@@ -884,12 +896,29 @@ func runRingDaemon(config: Config) {
         var lastAppWin = ""
         var lastLoggedSig = ""
         var lastLoggedTs: Double = 0
+        var lastPollTs: Double = 0
         var ticks = 0
 
         while true {
-            let loopStart = Date().timeIntervalSince1970
+            let nowLoop = Date().timeIntervalSince1970
+            // Check if a click/selection mouseUp happened >= 100ms ago (lets UI render the blue highlight first!)
+            let firedInteraction: Bool = globalInteractionLock.withLock {
+                if let its = globalPendingInteractionTs, (nowLoop - its) >= 0.10 {
+                    globalPendingInteractionTs = nil
+                    return true
+                }
+                return false
+            }
+            let dueForPoll = (nowLoop - lastPollTs) >= pollInterval
+
+            if !firedInteraction && !dueForPoll {
+                try? await Task.sleep(nanoseconds: 60_000_000) // 60ms lightweight wake check
+                continue
+            }
+
             // Never call SCShareableContent when Screen Recording permission is missing
             if !isPaused() && CGPreflightScreenCaptureAccess() {
+                lastPollTs = nowLoop
                 do {
                     let rawImg = try await captureMainDisplayImage()
                     let scaled = downscaleEven(rawImg, maxWidth: config.maxWidth)
@@ -916,7 +945,7 @@ func runRingDaemon(config: Config) {
                         oldW.finishSync()
                     }
 
-                    if diff >= config.diffThreshold || appChanged || needRotate {
+                    if firedInteraction || diff >= config.diffThreshold || appChanged || needRotate {
                         let activeW: HEVCChunkWriter? = globalWriterLock.withLock {
                             if globalCurrentWriter == nil {
                                 let ms = Int64((nowTs * 1000.0).rounded())
@@ -940,6 +969,7 @@ func runRingDaemon(config: Config) {
                                 )
                             }
 
+                            let trig = firedInteraction ? "click" : (appChanged ? "app" : "poll")
                             let ev = ScreenEvent(
                                 ts: nowTs,
                                 path: w.path,
@@ -949,7 +979,8 @@ func runRingDaemon(config: Config) {
                                 window: ax.window,
                                 focusedRole: ax.focusedRole,
                                 focusedText: ax.focusedText,
-                                diff: (diff * 10).rounded() / 10
+                                diff: (diff * 10).rounded() / 10,
+                                trigger: trig
                             )
                             appendEvent(ev, to: config.eventsPath)
                             let sig = "\(ax.app)|\(ax.window)|\(ax.focusedText.prefix(60))"
@@ -972,10 +1003,8 @@ func runRingDaemon(config: Config) {
                     fputs("⚠️  Screen capture error: \(error.localizedDescription)\n", stderr)
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                 }
-            }
-            let elapsedNs = UInt64(max(0, Date().timeIntervalSince1970 - loopStart) * 1_000_000_000)
-            if intervalNs > elapsedNs {
-                try? await Task.sleep(nanoseconds: intervalNs - elapsedNs)
+            } else {
+                lastPollTs = nowLoop
             }
         }
     }
