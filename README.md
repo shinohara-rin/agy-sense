@@ -1,0 +1,57 @@
+# agy-sense
+
+Ultra-lightweight, zero-dependency macOS sensory ring buffers (audio + screen + Accessibility) for native multimodal AI agents.
+
+Built around the **Bitter Lesson** for multimodal harnesses: instead of heavy OCR/Whisper/RAG glue that throws away raw signal, keep two tiny (~10–12 MB RAM each) rolling ring buffers aligned on the same Unix clock and let strong native multimodal models pull exact slices on demand.
+
+## Components
+
+| Component | Binary | Footprint | What it does |
+|---|---|---|---|
+| `audio/` | `agy-ptt` | ~11 MB RAM, <0.5% CPU | Continuous 10-min 16kHz mono PCM ring buffer (~19 MB on disk). Tap `Right ⌘` (`<0.4s`) as Voice Enter or hold (`≥0.4s`) for PTT; random-access `--timeline`, `--slice`, `--expand`. |
+| `screen/` | `agy-screen` | ~12 MB RAM, ~0% CPU | Change-gated `ScreenCaptureKit` + `AXUIElement` ring buffer (~10 min). Press `F5` for zero-CPU click-through cyan edge-glow privacy pause. Grep-friendly `activity.log`, adaptive `--overview` mosaic contact sheet, exact `--frame --at <ts>`, and lazy on-demand `--sync-video`. |
+
+## Quick Start
+
+```bash
+./build.sh
+```
+
+Start both daemons:
+
+```bash
+agy-ptt --ring
+agy-screen --ring
+```
+
+### Audio primitives (`agy-ptt`)
+
+```bash
+agy-ptt --status
+agy-ptt --timeline --last 120
+agy-ptt --slice --from <ts> --to <ts>
+agy-ptt --expand <clip.m4a> --before 5 --after 5
+```
+
+### Screen + AX primitives (`agy-screen`)
+
+```bash
+agy-screen --status
+agy-screen --timeline --last 180
+agy-screen --ax
+agy-screen --overview --cols 4 --rows 2 --last 180   # 8-tile overview
+agy-screen --overview --cols 6 --rows 5 --last 600   # 30-tile 10-min mosaic
+agy-screen --frame --at <unix_ts>                    # exact 1440px JPEG
+agy-screen --sync-video --audio <clip.m4a>           # lazy aligned A/V .mp4
+```
+
+Grep recent window/app/focus activity directly:
+
+```bash
+grep -i slack ~/Desktop/agy-screen/activity.log | tail -n 10
+```
+
+## Privacy
+
+- Press **`F5`** (`Fn+F5` or MacBook physical `F5`) anytime to pause/resume screen capture with a click-through cyan screen-edge glow indicator.
+- All runtime data (`ring/`, `clips/`, `views/`, `*.jsonl`, `activity.log`) stays strictly local and is excluded by `.gitignore`.
