@@ -1,78 +1,38 @@
 # agy-sense
 
-Ultra-lightweight, zero-dependency macOS sensory ring buffers (audio + screen + Accessibility) for native multimodal AI agents.
+Always-on audio and screen memory for [Antigravity (`agy`)](https://antigravity.google) on macOS.
 
-Built around the **Bitter Lesson** for multimodal harnesses: instead of heavy OCR/Whisper/RAG glue that throws away raw signal, keep two tiny (~10–12 MB RAM each) rolling ring buffers aligned on the same Unix clock and let strong native multimodal models pull exact slices on demand.
+## Why this exists
 
-## Components
+Working with a coding agent still breaks your flow whenever you have to stop, type out what you are looking at, take a screenshot, or explain which tab and line you mean.
 
-| Component | Artifact | Footprint | What it does |
-|---|---|---|---|
-| `app/` | `AgySense.app` | Menu-bar only (`LSUIElement`) | Headless singleton supervisor that owns one global `agy-ptt` + `agy-screen` daemon inside a single macOS `.app` bundle for clean one-time TCC permissions across all sessions. |
-| `audio/` | `agy-ptt` | ~10 MB RAM, <0.5% CPU | Continuous 10-min 16kHz mono PCM ring buffer (~19 MB on disk). Tap `Right ⌘` (`<0.4s`) as Voice Enter or hold (`≥0.4s`) for PTT; random-access `--timeline`, `--thumbnail`, `--slice`, `--expand`. |
-| `screen/` | `agy-screen` | ~12 MB RAM, ~0% CPU | Change-gated `ScreenCaptureKit` + `AXUIElement` ring buffer encoded as **60s hardware HEVC (`.mp4`) fragmented chunks** (3h / 500 MB cap). Press `F5` for mic+screen privacy pause with zero-CPU cyan edge glow. Grep-friendly `activity.log`, deep-DOM `--ax`, adaptive `--overview` mosaic, hardware `--frame --at <ts>`, and lazy `--sync-video`. |
+With `agy-sense` running in your menu bar, you just talk and point. Tap `Right ⌘` after you finish a thought (or hold it for push-to-talk) and say "look at what I just highlighted" or "how should I reply to this message." Even if you already switched windows, Antigravity can pull the raw audio clip and the exact screen frame from that second.
 
-## Quick Start
+Most screen-memory tools run always-on OCR, local transcription, and vector databases in the background, burning CPU and gigabytes of RAM while discarding tone of voice, layout, and small visual details. Following the Bitter Lesson, `agy-sense` keeps two small rolling ring buffers on the same Unix clock (~25 to 50 MB RAM total) and lets Antigravity's native multimodal models read raw audio, hardware-encoded video frames, or the Accessibility tree only when you ask.
 
-```bash
-./build.sh
-open ./AgySense.app
+## Install with Antigravity
+
+Requires Apple Silicon macOS 14+ and [Antigravity](https://antigravity.google). Paste this prompt into an Antigravity session:
+
+```text
+Install and set up https://github.com/shinohara-rin/agy-sense on this Mac:
+1. Download the latest AgySense-*-macos-arm64.zip from GitHub Releases, unzip AgySense.app into ~/Applications/AgySense.app, clear macOS quarantine (`xattr -dr com.apple.quarantine ~/Applications/AgySense.app`), and symlink `agy-ptt` and `agy-screen` from `~/Applications/AgySense.app/Contents/MacOS/` into `~/.local/bin/`.
+2. Download `skills/agy-sense/SKILL.md` from the repo into `~/.gemini/skills/agy-sense/SKILL.md`.
+3. Run `open ~/Applications/AgySense.app` and walk me through granting Microphone, Screen Recording, and Accessibility permissions from the menu-bar icon.
+4. (Optional) If I want offline audio search thumbnails, download and run `scripts/install-asr.sh sensevoice` from the repo.
 ```
 
-`AgySense.app` appears only in the macOS menu bar (no Dock icon, no windows) and supervises both ring buffers globally. Every terminal or AI agent session simply calls the stateless CLI commands (`agy-ptt` / `agy-screen`).
+Once installed, ask Antigravity to turn on voice mode, check what was on your screen, or explain what it can do. All CLI commands and agent workflows live in [skills/agy-sense/SKILL.md](skills/agy-sense/SKILL.md).
 
-### Audio primitives (`agy-ptt`)
+## What runs on your Mac
 
-```bash
-agy-ptt --status
-agy-ptt --timeline --last 120
-agy-ptt --thumbnail --last 180                       # lazy on-demand ASR thumbnails (0 MB idle RAM)
-agy-ptt --thumbnail --asr sensevoice|paraformer|apple
-agy-ptt --slice --from <ts> --to <ts>
-agy-ptt --expand <clip.m4a> --before 5 --after 5
-```
+`AgySense.app` lives in the macOS menu bar with no Dock icon and no windows. It owns one set of macOS permissions and supervises two lightweight buffers:
 
-Install the optional local ASR thumbnail runtime (`SenseVoice int8` default, or `paraformer`):
-
-```bash
-./scripts/install-asr.sh sensevoice   # default (~186 MB total, includes BGM/Speech tags)
-./scripts/install-asr.sh paraformer   # ultra-compact (~102 MB total)
-```
-
-Configure the default backend via `--asr`, `AGY_ASR_BACKEND`, or `~/.config/agy-sense/config.json`:
-
-```json
-{ "asr_backend": "sensevoice", "asr_locale": "zh-CN" }
-```
-
-### Screen + AX primitives (`agy-screen`)
-
-```bash
-agy-screen --status
-agy-screen --timeline --last 180
-agy-screen --ax
-agy-screen --overview --cols 4 --rows 2 --last 180   # 8-tile overview
-agy-screen --overview --cols 6 --rows 5 --last 600   # 30-tile 10-min mosaic
-agy-screen --frame --at <unix_ts>                    # exact 1440px JPEG
-agy-screen --sync-video --audio <clip.m4a>           # lazy aligned A/V .mp4
-```
-
-Grep recent window/app/focus activity directly:
-
-```bash
-grep -i slack ~/Desktop/agy-screen/activity.log | tail -n 10
-```
+- Audio ring (`agy-ptt`, ~10 MB RAM): keeps the last 10 minutes of 16 kHz mono audio (~19 MB on disk). Tap `Right ⌘` as a voice enter key to send what you just said, or hold `Right ⌘` for push-to-talk. If the start or end gets clipped, Antigravity can expand the slice directly from the ring buffer.
+- Screen and Accessibility ring (`agy-screen`, ~12 MB RAM): records 1 fps change-gated frames plus click/selection keyframes as 60-second hardware HEVC `.mp4` chunks (capped at 3 hours or 500 MB), alongside a plain-text `activity.log` of active apps and window titles.
 
 ## Privacy
 
-- Press **`F5`** (`Fn+F5` or MacBook physical `F5`) anytime to pause/resume screen capture with a click-through cyan screen-edge glow indicator.
-- All runtime data (`ring/`, `clips/`, `views/`, `*.jsonl`, `activity.log`) stays strictly local and is excluded by `.gitignore`.
+Press `F5` anytime to pause or resume both microphone and screen capture. A click-through cyan border glow appears while paused (you can flip this in the menu bar to glow while recording instead).
 
-## Roadmap
-
-- **`AgySense.app` (Menu-Bar Singleton Daemon)**: Package both audio + screen/AX ring buffers into a single `LSUIElement` macOS menu-bar app (status bar icon only, no GUI) with one-time macOS TCC permissions, leaving all CLIs (`agy-ptt`, `agy-screen`, `agy-sense`) as pure stateless clients across all agent sessions.
-- **Forgetting-Curve Compaction (Temporal + Spatial Mipmap)**: Record recent working memory (last 5–10m) at high FPS + full resolution + every click/selection keyframe, then progressively thin low-salience frames and downscale resolution (`1440px → 960px → 480px`) as history ages from minutes to hours/days.
-- **Voice-Triggered Cue (No-Hotkey Mode)**: Pair the VAD gate with a lightweight single-token native audio decision model (e.g., `PolyAI/Dialog-DCN-1-E4B` 4-bit or `Qwen-Audio-Jev-0.8B`) to detect *"addressed to AI + end-of-turn"* directly from prosody, keeping physical `Right ⌘` as deterministic fallback.
-- **Incremental Thumbnail Cache**: Cache per-episode ASR thumbnails so repeated `--thumbnail` queries return in `<0.1s`.
-- **Unified Agent Skill**: Ship a single `agy-sense` skill exposing audio, screen, `activity.log` grep, and `--sync-video` to any conversation.
-
+Ring buffers stay on your Mac and roll over automatically. Nothing is sent anywhere unless you ask Antigravity to read a clip or frame in a conversation.

@@ -109,7 +109,7 @@ struct Config {
     var expandBefore: TimeInterval = 3.0
     var expandAfter: TimeInterval = 2.0
     var asrBackend: AsrBackend = .auto
-    var asrLocale: String = "zh-CN"
+    var asrLocale: String = Locale.preferredLanguages.first ?? Locale.current.identifier
     var asrModelDir: String = ""
 
     mutating func finalizePaths() {
@@ -214,7 +214,7 @@ func printHelp() {
       --session <id>        Session/conversation ID for cursor & active marker
       --timeout <sec>       Optional timeout in seconds for --once / --wait-next
       --asr <backend>       ASR thumbnail backend: auto (default: sensevoice->paraformer->apple), sensevoice, paraformer, apple
-      --asr-locale <id>     Locale for Apple Speech backend (default: zh-CN)
+      --asr-locale <id>     Locale for Apple Speech backend (default: system locale)
       --asr-model-dir <dir> Custom sherpa-onnx model directory
       --wav                 Save WAV instead of M4A (AAC)
       --silent              Disable Tink/Pop/Basso feedback sounds
