@@ -10,7 +10,9 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/audio/main.swift" \
   -o "${ROOT}/agy-ptt" \
   -framework AVFoundation \
   -framework AppKit \
-  -framework CoreGraphics
+  -framework CoreGraphics \
+  -framework Speech \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "${ROOT}/audio/Info.plist"
 
 echo "Building agy-screen..."
 swiftc -O -target arm64-apple-macos14.0 "${ROOT}/screen/main.swift" \

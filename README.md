@@ -29,8 +29,23 @@ agy-screen --ring
 ```bash
 agy-ptt --status
 agy-ptt --timeline --last 120
+agy-ptt --thumbnail --last 180                       # lazy on-demand ASR thumbnails (0 MB idle RAM)
+agy-ptt --thumbnail --asr sensevoice|paraformer|apple
 agy-ptt --slice --from <ts> --to <ts>
 agy-ptt --expand <clip.m4a> --before 5 --after 5
+```
+
+Install the optional local ASR thumbnail runtime (`SenseVoice int8` default, or `paraformer`):
+
+```bash
+./scripts/install-asr.sh sensevoice   # default (~186 MB total, includes BGM/Speech tags)
+./scripts/install-asr.sh paraformer   # ultra-compact (~102 MB total)
+```
+
+Configure the default backend via `--asr`, `AGY_ASR_BACKEND`, or `~/.config/agy-sense/config.json`:
+
+```json
+{ "asr_backend": "sensevoice", "asr_locale": "zh-CN" }
 ```
 
 ### Screen + AX primitives (`agy-screen`)

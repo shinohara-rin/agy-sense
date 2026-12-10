@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import CoreGraphics
 import Foundation
+import Speech
 
 // MARK: - Constants
 
@@ -51,6 +52,7 @@ enum Mode {
     case daemon
     case status
     case timeline
+    case thumbnail
     case slice
     case expand
     case waitNext
@@ -60,6 +62,13 @@ enum Mode {
     case once
     case paste
     case tui
+}
+
+enum AsrBackend: String {
+    case auto = "auto"
+    case sensevoice = "sensevoice"
+    case paraformer = "paraformer"
+    case apple = "apple"
 }
 
 enum SubmitMode {
@@ -92,13 +101,16 @@ struct Config {
     var postRoll: TimeInterval = 0.55
     var maxCommitLookback: TimeInterval = 120.0
 
-    // Query / slice options
+    // Query / slice / thumbnail options
     var lastSeconds: TimeInterval = 60.0
     var fromTs: TimeInterval? = nil
     var toTs: TimeInterval? = nil
     var expandClip: String = ""
     var expandBefore: TimeInterval = 3.0
     var expandAfter: TimeInterval = 2.0
+    var asrBackend: AsrBackend = .auto
+    var asrLocale: String = "zh-CN"
+    var asrModelDir: String = ""
 
     mutating func finalizePaths() {
         if outputDir.isEmpty { outputDir = baseDir + "/clips" }
@@ -176,6 +188,8 @@ func printHelp() {
       ./agy-ptt --status                          Show daemon status, active session owner, and ring buffer stats
       ./agy-ptt --stop-daemon                     Stop the running --ring / --daemon recorder process
       ./agy-ptt --timeline [--last 60]            Print compact ASCII speech timeline of recent ring buffer
+      ./agy-ptt --thumbnail [--last 180] [--asr auto|sensevoice|paraformer|apple]
+                                                  Lazy on-demand rough ASR thumbnails of recent ring speech (0 MB idle RAM)
       ./agy-ptt --slice --from <ts> --to <ts>     Extract an exact timestamp window from ring buffer to clips/
       ./agy-ptt --slice --last <sec>              Extract the last N seconds from ring buffer to clips/
       ./agy-ptt --expand <clip> [--before 3] [--after 2]
@@ -199,6 +213,9 @@ func printHelp() {
       --inbox <path>        Inbox JSONL path (default: ~/Desktop/agy-ptt/inbox.jsonl)
       --session <id>        Session/conversation ID for cursor & active marker
       --timeout <sec>       Optional timeout in seconds for --once / --wait-next
+      --asr <backend>       ASR thumbnail backend: auto (default: sensevoice->paraformer->apple), sensevoice, paraformer, apple
+      --asr-locale <id>     Locale for Apple Speech backend (default: zh-CN)
+      --asr-model-dir <dir> Custom sherpa-onnx model directory
       --wav                 Save WAV instead of M4A (AAC)
       --silent              Disable Tink/Pop/Basso feedback sounds
       -h, --help            Show this help
@@ -225,6 +242,24 @@ func parseArgs() -> Config {
             cfg.mode = .stopDaemon
         case "--timeline":
             cfg.mode = .timeline
+        case "--thumbnail":
+            cfg.mode = .thumbnail
+            if !args.contains("--last") { cfg.lastSeconds = 180.0 }
+        case "--asr":
+            i += 1
+            guard i < args.count, let b = AsrBackend(rawValue: args[i].lowercased()) else {
+                fputs("Invalid --asr. Choices: auto, sensevoice, paraformer, apple\n", stderr)
+                exit(1)
+            }
+            cfg.asrBackend = b
+        case "--asr-locale":
+            i += 1
+            guard i < args.count else { fputs("Missing --asr-locale\n", stderr); exit(1) }
+            cfg.asrLocale = args[i]
+        case "--asr-model-dir":
+            i += 1
+            guard i < args.count else { fputs("Missing --asr-model-dir\n", stderr); exit(1) }
+            cfg.asrModelDir = (args[i] as NSString).expandingTildeInPath
         case "--slice":
             cfg.mode = .slice
         case "--expand":
@@ -896,6 +931,360 @@ func runTimeline(config: Config) {
             eTs,
             wave,
             status
+        ))
+    }
+}
+
+// MARK: - Lazy On-Demand Audio Thumbnails (Pluggable ASR: SenseVoice / Paraformer / Apple)
+
+struct AsrResult {
+    var text: String
+    var lang: String = ""
+    var event: String = ""
+}
+
+func loadAsrUserConfig() -> [String: String] {
+    let path = FileManager.default.homeDirectoryForCurrentUser.path + "/.config/agy-sense/config.json"
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return [:]
+    }
+    var out: [String: String] = [:]
+    for (k, v) in obj {
+        if let s = v as? String { out[k] = s }
+    }
+    return out
+}
+
+func resolveSherpaBinary() -> String? {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let candidates = [
+        home + "/.local/share/agy-sense/sherpa-onnx/bin/sherpa-onnx-offline",
+        "/opt/homebrew/bin/sherpa-onnx-offline",
+        "/usr/local/bin/sherpa-onnx-offline",
+    ]
+    for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
+        return c
+    }
+    return nil
+}
+
+func resolveAsrBackend(config: Config) -> (AsrBackend, String) {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let senseDir = home + "/.local/share/agy-sense/models/sense-voice-int8"
+    let paraDir = home + "/.local/share/agy-sense/models/paraformer-zh-small"
+    let fm = FileManager.default
+
+    var requested = config.asrBackend
+    if requested == .auto {
+        if let envVal = ProcessInfo.processInfo.environment["AGY_ASR_BACKEND"],
+           let b = AsrBackend(rawValue: envVal.lowercased()) {
+            requested = b
+        } else if let cfgVal = loadAsrUserConfig()["asr_backend"],
+                  let b = AsrBackend(rawValue: cfgVal.lowercased()) {
+            requested = b
+        }
+    }
+
+    if requested == .sensevoice {
+        let dir = config.asrModelDir.isEmpty ? senseDir : config.asrModelDir
+        return (.sensevoice, dir)
+    }
+    if requested == .paraformer {
+        let dir = config.asrModelDir.isEmpty ? paraDir : config.asrModelDir
+        return (.paraformer, dir)
+    }
+    if requested == .apple {
+        return (.apple, "")
+    }
+
+    // .auto: prefer SenseVoice int8 -> Paraformer-zh-small -> Apple native on-device Speech
+    if resolveSherpaBinary() != nil {
+        if fm.fileExists(atPath: senseDir + "/model.int8.onnx") {
+            return (.sensevoice, senseDir)
+        }
+        if fm.fileExists(atPath: paraDir + "/model.int8.onnx") {
+            return (.paraformer, paraDir)
+        }
+    }
+    return (.apple, "")
+}
+
+func transcribeBatchSherpa(
+    backend: AsrBackend,
+    modelDir: String,
+    wavPaths: [String]
+) -> [String: AsrResult] {
+    guard !wavPaths.isEmpty else { return [:] }
+    guard let bin = resolveSherpaBinary() else {
+        fputs("❌ sherpa-onnx-offline not found. Run scripts/install-asr.sh sensevoice\n", stderr)
+        exit(1)
+    }
+    let modelPath = modelDir + "/model.int8.onnx"
+    let tokensPath = modelDir + "/tokens.txt"
+    guard FileManager.default.fileExists(atPath: modelPath),
+          FileManager.default.fileExists(atPath: tokensPath) else {
+        fputs("❌ ASR model not found in \(modelDir). Run scripts/install-asr.sh \(backend.rawValue)\n", stderr)
+        exit(1)
+    }
+
+    var args: [String] = [
+        "--tokens=\(tokensPath)",
+        "--num-threads=6",
+    ]
+    if backend == .sensevoice {
+        args.append("--sense-voice-model=\(modelPath)")
+        args.append("--sense-voice-use-itn=1")
+    } else {
+        args.append("--paraformer=\(modelPath)")
+    }
+    args.append(contentsOf: wavPaths)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: bin)
+    proc.arguments = args
+    var env = ProcessInfo.processInfo.environment
+    let libDir = ((bin as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent + "/lib"
+    env["DYLD_LIBRARY_PATH"] = libDir + (env["DYLD_LIBRARY_PATH"].map { ":\($0)" } ?? "")
+    proc.environment = env
+
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+
+    do {
+        try proc.run()
+        // Drain both pipes concurrently so neither buffer blocks
+        var outData = Data()
+        let g = DispatchGroup()
+        g.enter()
+        DispatchQueue.global().async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            g.leave()
+        }
+        _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+        g.wait()
+        proc.waitUntilExit()
+
+        let output = String(data: outData, encoding: .utf8) ?? ""
+        // sherpa-onnx-offline writes one JSON result line to stdout per input wav in exact order
+        var results: [String: AsrResult] = [:]
+        var jsonLines: [String] = []
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("{") && line.hasSuffix("}") {
+                jsonLines.append(line)
+            }
+        }
+        for (idx, line) in jsonLines.enumerated() where idx < wavPaths.count {
+            if let data = line.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let text = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let lang = (obj["lang"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let ev = (obj["event"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                results[wavPaths[idx]] = AsrResult(text: text, lang: lang, event: ev)
+            }
+        }
+        return results
+    } catch {
+        fputs("❌ Failed to run sherpa-onnx-offline: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
+func transcribeBatchApple(localeId: String, wavPaths: [String]) -> [String: AsrResult] {
+    guard let rec = SFSpeechRecognizer(locale: Locale(identifier: localeId)), rec.isAvailable else {
+        fputs("❌ Apple SFSpeechRecognizer unavailable for \(localeId).\n", stderr)
+        exit(1)
+    }
+    if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+        let sem = DispatchSemaphore(value: 0)
+        SFSpeechRecognizer.requestAuthorization { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 10.0)
+    }
+    guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+        fputs("❌ Apple Speech Recognition permission not granted (System Settings -> Privacy & Security -> Speech Recognition).\n", stderr)
+        exit(2)
+    }
+
+    var results: [String: AsrResult] = [:]
+    for wav in wavPaths {
+        let req = SFSpeechURLRecognitionRequest(url: URL(fileURLWithPath: wav))
+        req.requiresOnDeviceRecognition = rec.supportsOnDeviceRecognition
+        req.shouldReportPartialResults = false
+        let sem = DispatchSemaphore(value: 0)
+        var text = ""
+        rec.recognitionTask(with: req) { res, err in
+            if err != nil {
+                sem.signal()
+                return
+            }
+            if let r = res, r.isFinal {
+                text = r.bestTranscription.formattedString
+                sem.signal()
+            }
+        }
+        _ = sem.wait(timeout: .now() + 15.0)
+        results[wav] = AsrResult(text: text, lang: localeId, event: "")
+    }
+    return results
+}
+
+func writeRIFFWav16kMono(samples: [Int16], path: String) throws {
+    let dataSize = UInt32(samples.count * 2)
+    let riffSize = UInt32(36) + dataSize
+    var header = Data(capacity: 44 + Int(dataSize))
+    func appendLE<T: FixedWidthInteger>(_ v: T) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { header.append(contentsOf: $0) }
+    }
+    header.append(contentsOf: "RIFF".utf8)
+    appendLE(riffSize)
+    header.append(contentsOf: "WAVEfmt ".utf8)
+    appendLE(UInt32(16))        // PCM fmt chunk size
+    appendLE(UInt16(1))         // AudioFormat = PCM
+    appendLE(UInt16(1))         // Channels = 1
+    appendLE(UInt32(16_000))    // SampleRate = 16000
+    appendLE(UInt32(32_000))    // ByteRate = 16000 * 2
+    appendLE(UInt16(2))         // BlockAlign = 2
+    appendLE(UInt16(16))        // BitsPerSample = 16
+    header.append(contentsOf: "data".utf8)
+    appendLE(dataSize)
+    samples.withUnsafeBufferPointer { buf in
+        header.append(UnsafeBufferPointer(
+            start: UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self),
+            count: samples.count * 2
+        ))
+    }
+    try header.write(to: URL(fileURLWithPath: path))
+}
+
+func runThumbnail(config: Config) {
+    let t0 = Date()
+    let chunks = listRingChunks(ringDir: config.ringDir)
+    guard let newest = chunks.last, let oldest = chunks.first else {
+        print("Ring buffer is empty (no chunks in \(config.ringDir)).")
+        return
+    }
+    let windowEnd = newest.endTs
+    let windowStart = max(oldest.startTs, windowEnd - config.lastSeconds)
+    let samples = readRingSamples(ringDir: config.ringDir, fromTs: windowStart, toTs: windowEnd)
+    let rms = computeFrameRMS(samples: samples)
+    let threshold = adaptiveSpeechThreshold(rmsFrames: rms)
+
+    // Cluster into coherent speech episodes (merge pauses <= 3.5s = 35 frames)
+    struct Episode { var startFrame: Int; var endFrame: Int; var activeFrames: Int }
+    var episodes: [Episode] = []
+    var cur: Episode? = nil
+    var silentRun = 0
+
+    for (idx, val) in rms.enumerated() {
+        if val >= threshold {
+            if cur == nil {
+                cur = Episode(startFrame: idx, endFrame: idx, activeFrames: 1)
+            } else {
+                cur!.endFrame = idx
+                cur!.activeFrames += 1
+            }
+            silentRun = 0
+        } else if cur != nil {
+            silentRun += 1
+            if silentRun >= 35 {
+                episodes.append(cur!)
+                cur = nil
+                silentRun = 0
+            }
+        }
+    }
+    if let c = cur { episodes.append(c) }
+    let usable = episodes.filter { $0.activeFrames >= 8 }
+
+    let (backend, modelDir) = resolveAsrBackend(config: config)
+    if usable.isEmpty {
+        print("Audio thumbnails: \(formatLocalTime(windowStart)) -> \(formatLocalTime(windowEnd)) (backend: \(backend.rawValue), no speech detected)")
+        return
+    }
+
+    // Write temporary 16kHz WAV sub-chunks (<= 25s each so SenseVoice stays within optimal window)
+    struct SubChunk { let epIdx: Int; let wavPath: String }
+    var subChunks: [SubChunk] = []
+    var epTimes: [(Double, Double)] = []
+    let pid = getpid()
+
+    for (epIdx, ep) in usable.enumerated() {
+        let sTs = max(windowStart, windowStart + Double(ep.startFrame) * 0.1 - 0.35)
+        let eTs = min(windowEnd, windowStart + Double(ep.endFrame + 1) * 0.1 + 0.35)
+        epTimes.append((sTs, eTs))
+
+        var cursor = sTs
+        var part = 0
+        while cursor < eTs {
+            let chunkEnd = min(eTs, cursor + 25.0)
+            if chunkEnd - cursor < 0.35 { break }
+            let loSample = max(0, Int(((cursor - windowStart) * kSampleRate).rounded()))
+            let hiSample = min(samples.count, Int(((chunkEnd - windowStart) * kSampleRate).rounded()))
+            if hiSample > loSample {
+                let slice = Array(samples[loSample..<hiSample])
+                let wavPath = "/tmp/agy-thumb-\(pid)-\(epIdx)-\(part).wav"
+                try? writeRIFFWav16kMono(samples: slice, path: wavPath)
+                subChunks.append(SubChunk(epIdx: epIdx, wavPath: wavPath))
+            }
+            cursor = chunkEnd
+            part += 1
+        }
+    }
+    defer {
+        for sc in subChunks { try? FileManager.default.removeItem(atPath: sc.wavPath) }
+    }
+
+    let wavPaths = subChunks.map { $0.wavPath }
+    let rawResults: [String: AsrResult]
+    switch backend {
+    case .sensevoice, .paraformer:
+        rawResults = transcribeBatchSherpa(backend: backend, modelDir: modelDir, wavPaths: wavPaths)
+    case .apple, .auto:
+        let locale = loadAsrUserConfig()["asr_locale"] ?? config.asrLocale
+        rawResults = transcribeBatchApple(localeId: locale, wavPaths: wavPaths)
+    }
+
+    // Reassemble per-episode thumbnails
+    var epTexts = Array(repeating: [String](), count: usable.count)
+    var epTags = Array(repeating: Set<String>(), count: usable.count)
+    for sc in subChunks {
+        if let r = rawResults[sc.wavPath] {
+            if !r.text.isEmpty { epTexts[sc.epIdx].append(r.text) }
+            if !r.event.isEmpty && r.event != "<|Speech|>" && r.event != "<|Event_UNK|>" {
+                epTags[sc.epIdx].insert(r.event.replacingOccurrences(of: "<|", with: "").replacingOccurrences(of: "|>", with: ""))
+            }
+        }
+    }
+
+    let inbox = loadAllInboxEntries(inboxPath: config.inboxPath)
+    let elapsed = Date().timeIntervalSince(t0)
+    print(String(
+        format: "Audio thumbnails: %@ -> %@ (backend: %@, %d episodes, %.2fs total)",
+        formatLocalTime(windowStart), formatLocalTime(windowEnd), backend.rawValue, usable.count, elapsed
+    ))
+
+    for (idx, (sTs, eTs)) in epTimes.enumerated() {
+        var status = "UNMARKED"
+        for entry in inbox {
+            let es = entry.startTs ?? (entry.ts - entry.duration)
+            let ee = entry.endTs ?? entry.ts
+            if min(eTs, ee) - max(sTs, es) > 0.4 {
+                status = "COMMITTED"
+                break
+            }
+        }
+        let tagStr = epTags[idx].isEmpty ? "" : "[\(epTags[idx].sorted().joined(separator: ","))] "
+        let joined = epTexts[idx].joined(separator: " ")
+        let preview = joined.isEmpty ? "(non-speech / quiet)" : joined
+        let paddedStatus = status.padding(toLength: 9, withPad: " ", startingAt: 0)
+        print(String(
+            format: "  #%d  %@ - %@ (%4.1fs) [%.1f..%.1f] %@ %@%@",
+            idx + 1, formatLocalTime(sTs), formatLocalTime(eTs), eTs - sTs, sTs, eTs,
+            paddedStatus, tagStr, preview
         ))
     }
 }
@@ -1712,6 +2101,8 @@ case .status:
     print("Inbox clips:  \(inboxCount)")
 case .timeline:
     runTimeline(config: config)
+case .thumbnail:
+    runThumbnail(config: config)
 case .slice:
     runSlice(config: config)
 case .expand:
