@@ -2114,9 +2114,11 @@ case .tui:
     ensureMicPermission()
     runTUIMode(recorder: Recorder(config: config))
 case .ring:
-    _ = NSApplication.shared
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
     runRingMode(config: config)
 case .daemon, .once, .paste:
-    _ = NSApplication.shared
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
     runGlobalPTT(recorder: Recorder(config: config))
 }

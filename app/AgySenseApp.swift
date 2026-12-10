@@ -34,6 +34,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     private var toggleAudioItem: NSMenuItem!
     private var toggleScreenItem: NSMenuItem!
     private var refreshTimer: Timer?
+    private var sigUsr1Source: DispatchSourceSignal?
     private let kInvertGlowKey = "glowOnActive"
     private let kInvertGlowPath = "/tmp/agy-screen-glow-on-active"
 
@@ -70,15 +71,10 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         lastScreenOK = CGPreflightScreenCaptureAccess()
         lastAxOK = AXIsProcessTrusted()
 
-        // Gently prompt Microphone if undetermined on first run
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                DispatchQueue.main.async { self?.updateUI() }
-            }
-        }
-
+        // Never auto-pop permission prompts at launch; user clicks the ⚠️ menu items when ready.
         startAudioDaemon()
         startScreenDaemon()
+        installChildSyncSignal()
         updateUI()
 
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -148,7 +144,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        pauseScreenItem = NSMenuItem(title: "Pause Screen Capture (F5)", action: #selector(onToggleScreenPause), keyEquivalent: "")
+        pauseScreenItem = NSMenuItem(title: "Privacy Pause — Mic & Screen (F5)", action: #selector(onToggleScreenPause), keyEquivalent: "")
         pauseScreenItem.target = self
         menu.addItem(pauseScreenItem)
 
@@ -220,8 +216,38 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         return fh
     }
 
+    private func isPrivacyPaused() -> Bool {
+        FileManager.default.fileExists(atPath: "/tmp/agy-screen-paused")
+    }
+
+    private func installChildSyncSignal() {
+        signal(SIGUSR1, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        src.setEventHandler { [weak self] in
+            self?.syncAudioWithPrivacyPause()
+            self?.updateUI()
+        }
+        src.resume()
+        sigUsr1Source = src
+    }
+
+    private func syncAudioWithPrivacyPause() {
+        if isPrivacyPaused() {
+            // Stop agy-ptt completely so macOS immediately releases the microphone & orange dot!
+            if audioProc?.isRunning == true {
+                stopAudioDaemon()
+            }
+        } else {
+            if audioEnabled && isMicGranted() && AXIsProcessTrusted() && audioProc?.isRunning != true {
+                startAudioDaemon()
+            }
+        }
+    }
+
     private func startAudioDaemon() {
-        guard audioEnabled, FileManager.default.isExecutableFile(atPath: pttBin) else { return }
+        guard audioEnabled, !isPrivacyPaused(), FileManager.default.isExecutableFile(atPath: pttBin) else { return }
+        // Never spawn agy-ptt in a crash/prompt loop before permissions are actually granted!
+        guard isMicGranted() && AXIsProcessTrusted() else { return }
         stopAudioDaemon()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pttBin)
@@ -231,8 +257,9 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
             proc.standardError = fh
         }
         proc.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                guard let self, !self.isQuitting, self.audioEnabled else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                guard let self, !self.isQuitting, self.audioEnabled, !self.isPrivacyPaused() else { return }
+                guard self.isMicGranted() && AXIsProcessTrusted() else { return }
                 if self.audioProc?.isRunning != true {
                     self.startAudioDaemon()
                 }
@@ -255,6 +282,8 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
 
     private func startScreenDaemon() {
         guard screenEnabled, FileManager.default.isExecutableFile(atPath: screenBin) else { return }
+        // Never spawn agy-screen (which invokes SCShareableContent) before Screen Recording is granted!
+        guard CGPreflightScreenCaptureAccess() else { return }
         stopScreenDaemon()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: screenBin)
@@ -264,8 +293,9 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
             proc.standardError = fh
         }
         proc.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 guard let self, !self.isQuitting, self.screenEnabled else { return }
+                guard CGPreflightScreenCaptureAccess() else { return }
                 if self.screenProc?.isRunning != true {
                     self.startScreenDaemon()
                 }
@@ -308,12 +338,17 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         let screenOK = CGPreflightScreenCaptureAccess()
         let axOK = AXIsProcessTrusted()
 
-        // Auto-restart child daemon the instant a missing permission turns green!
-        if (!lastMicOK && micOK) || (!lastAxOK && axOK) {
-            if audioEnabled { startAudioDaemon() }
+        // Auto-start/stop child daemons in sync with permissions and F5 privacy pause
+        let pausedNow = isPrivacyPaused()
+        if audioEnabled && !pausedNow && micOK && axOK && audioProc?.isRunning != true {
+            startAudioDaemon()
+        } else if (pausedNow || !micOK || !axOK) && audioProc?.isRunning == true {
+            stopAudioDaemon()
         }
-        if (!lastScreenOK && screenOK) || (!lastAxOK && axOK) {
-            if screenEnabled { startScreenDaemon() }
+        if screenEnabled && screenOK && screenProc?.isRunning != true {
+            startScreenDaemon()
+        } else if !screenOK && screenProc?.isRunning == true {
+            stopScreenDaemon()
         }
         lastMicOK = micOK
         lastScreenOK = screenOK
@@ -354,16 +389,17 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let (aChunks, aMB) = dirStats(homeDir + "/Desktop/agy-ptt/ring", ext: ".pcm")
+        let aState = !audioEnabled ? "OFF" : (screenPaused ? "PAUSED" : (audioAlive ? "ON" : "WAIT"))
         audioStatsItem.title = String(
             format: "  Audio:  %@ (%d chunks, %.1f MB)",
-            audioAlive ? "ON" : "OFF", aChunks, aMB
+            aState, aChunks, aMB
         )
 
-        let (sFrames, sMB) = dirStats(homeDir + "/Desktop/agy-screen/ring", ext: ".jpg")
+        let (sChunks, sMB) = dirStats(homeDir + "/Desktop/agy-screen/ring", ext: ".mp4")
         let sState = !screenAlive ? "OFF" : (screenPaused ? "PAUSED" : "ON")
         screenStatsItem.title = String(
-            format: "  Screen: %@ (%d frames, %.1f MB)",
-            sState, sFrames, sMB
+            format: "  Screen: %@ (%d HEVC chunks, %.1f MB)",
+            sState, sChunks, sMB
         )
 
         if let owner = try? String(contentsOfFile: "/tmp/agy-ptt-owner", encoding: .utf8)
@@ -374,7 +410,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
             ownerItem.title = "  Focus:  (no active session — smart paste)"
         }
 
-        pauseScreenItem.title = screenPaused ? "Resume Screen Capture (F5)" : "Pause Screen Capture (F5)"
+        pauseScreenItem.title = screenPaused ? "Resume Mic & Screen (F5)" : "Privacy Pause — Mic & Screen (F5)"
         pauseScreenItem.isEnabled = screenAlive
         invertGlowItem.state = UserDefaults.standard.bool(forKey: kInvertGlowKey) ? .on : .off
         toggleAudioItem.state = audioEnabled ? .on : .off

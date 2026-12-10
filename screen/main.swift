@@ -1,6 +1,9 @@
+import AVFoundation
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
 import ImageIO
 import QuartzCore
@@ -28,9 +31,10 @@ struct Config {
     var activityLogPath: String = ""
     var outDir: String = ""
     var fps: Double = 0.5
-    var ringMinutes: Int = 10
+    var chunkSeconds: Double = 60.0
+    var ringMinutes: Int = 180
+    var maxDiskMB: Int = 500
     var maxWidth: Int = 1440
-    var jpegQuality: Double = 0.72
     var diffThreshold: Double = 1.4
     var lastSeconds: Double = 180.0
     var atTs: Double? = nil
@@ -55,7 +59,8 @@ let kInvertGlowFlagPath = "/tmp/agy-screen-glow-on-active"
 
 struct ScreenEvent: Codable {
     let ts: Double
-    let path: String
+    let path: String          // .mp4 chunk path (or legacy .jpg)
+    let offset: Double?       // PTS offset in seconds inside .mp4 chunk
     let app: String
     let bundleId: String
     let window: String
@@ -90,6 +95,10 @@ func setPaused(_ paused: Bool) {
     } else {
         try? FileManager.default.removeItem(atPath: kPausedFlagPath)
     }
+}
+
+func isGlowOnActive() -> Bool {
+    FileManager.default.fileExists(atPath: kInvertGlowFlagPath)
 }
 
 func playSound(_ name: String, silent: Bool) {
@@ -252,7 +261,7 @@ func dumpAXTree(maxLines: Int = 120, maxDepth: Int = 16) {
     for l in lines { print(l) }
 }
 
-// MARK: - Image Utilities (Diff, Resize, JPEG, Contact Sheet)
+// MARK: - Image Utilities (Diff, Even-Sized Scale, JPEG, PixelBuffer)
 
 func computeTinyLuma(_ image: CGImage, w: Int = 32, h: Int = 18) -> [UInt8] {
     var pixels = [UInt8](repeating: 0, count: w * h)
@@ -280,13 +289,14 @@ func lumaMAD(_ a: [UInt8], _ b: [UInt8]) -> Double {
     return Double(sum) / Double(a.count)
 }
 
-func downscaleIfNeeded(_ image: CGImage, maxWidth: Int) -> CGImage {
+func downscaleEven(_ image: CGImage, maxWidth: Int) -> CGImage {
     let w = image.width
     let h = image.height
-    guard w > maxWidth else { return image }
-    let scale = Double(maxWidth) / Double(w)
-    let newW = maxWidth
-    let newH = max(1, Int((Double(h) * scale).rounded()))
+    let scale = w > maxWidth ? Double(maxWidth) / Double(w) : 1.0
+    // Video codecs require even width & height
+    let newW = max(2, (Int((Double(w) * scale).rounded()) / 2) * 2)
+    let newH = max(2, (Int((Double(h) * scale).rounded()) / 2) * 2)
+    if newW == w && newH == h { return image }
     let cs = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
         data: nil,
@@ -302,7 +312,7 @@ func downscaleIfNeeded(_ image: CGImage, maxWidth: Int) -> CGImage {
     return ctx.makeImage() ?? image
 }
 
-func writeJPEG(_ image: CGImage, to url: URL, quality: Double) -> Bool {
+func writeJPEG(_ image: CGImage, to url: URL, quality: Double = 0.78) -> Bool {
     guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
         return false
     }
@@ -317,7 +327,177 @@ func loadCGImage(at path: String) -> CGImage? {
     return CGImageSourceCreateImageAtIndex(src, 0, nil)
 }
 
-// MARK: - Events Storage
+// MARK: - Hardware HEVC Fragmented MP4 Chunk Writer (Apple Silicon Media Engine)
+
+final class HEVCChunkWriter {
+    let path: String
+    let startTs: Double
+    let width: Int
+    let height: Int
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private var lastPts: Double = -1.0
+    private(set) var frameCount: Int = 0
+    private var finished = false
+
+    init(path: String, startTs: Double, width: Int, height: Int) throws {
+        self.path = path
+        self.startTs = startTs
+        self.width = width
+        self.height = height
+
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.removeItem(at: url)
+
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        // Fragmented MP4: flush playable moof fragments every 5s so open chunks are readable & crash-safe
+        writer.movieFragmentInterval = CMTime(seconds: 5.0, preferredTimescale: 600)
+        writer.shouldOptimizeForNetworkUse = false
+
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 1_200_000,
+                AVVideoMaxKeyFrameIntervalKey: 15,
+                AVVideoAllowFrameReorderingKey: false,
+            ],
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        input.expectsMediaDataInRealTime = true
+
+        let pbAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: pbAttrs
+        )
+        guard writer.canAdd(input) else {
+            throw NSError(domain: "agy-screen", code: 10, userInfo: [NSLocalizedDescriptionKey: "Cannot add HEVC video input"])
+        }
+        writer.add(input)
+        guard writer.startWriting() else {
+            throw writer.error ?? NSError(domain: "agy-screen", code: 11, userInfo: [NSLocalizedDescriptionKey: "Failed to start AVAssetWriter"])
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        self.writer = writer
+        self.input = input
+        self.adaptor = adaptor
+    }
+
+    func append(image: CGImage, atTs ts: Double) -> Double? {
+        guard !finished, writer.status == .writing else { return nil }
+        // Wait briefly if encoder backpressured
+        var spins = 0
+        while !input.isReadyForMoreMediaData && spins < 50 {
+            usleep(5_000)
+            spins += 1
+        }
+        guard input.isReadyForMoreMediaData else { return nil }
+
+        guard let pool = adaptor.pixelBufferPool else { return nil }
+        var pbOpt: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt) == kCVReturnSuccess,
+              let pb = pbOpt else { return nil }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: base,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var ptsSec = max(0.0, ts - startTs)
+        if ptsSec <= lastPts {
+            ptsSec = lastPts + 0.05
+        }
+        let pts = CMTime(seconds: ptsSec, preferredTimescale: 600)
+        if adaptor.append(pb, withPresentationTime: pts) {
+            lastPts = ptsSec
+            frameCount += 1
+            return ptsSec
+        }
+        return nil
+    }
+
+    func finishSync() {
+        guard !finished else { return }
+        finished = true
+        guard writer.status == .writing else { return }
+        input.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting {
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 5.0)
+    }
+}
+
+// MARK: - Hardware Frame Extractor (from HEVC .mp4 chunks or latest.jpg)
+
+final class FrameExtractorCache {
+    private var generators: [String: AVAssetImageGenerator] = [:]
+    private let latestPath: String
+
+    init(ringDir: String) {
+        self.latestPath = (ringDir as NSString).appendingPathComponent("latest.jpg")
+    }
+
+    private func generator(for mp4Path: String) -> AVAssetImageGenerator {
+        if let g = generators[mp4Path] { return g }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: mp4Path))
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.6, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.6, preferredTimescale: 600)
+        generators[mp4Path] = gen
+        return gen
+    }
+
+    func extract(event: ScreenEvent) -> CGImage? {
+        // Legacy standalone .jpg support
+        if event.path.hasSuffix(".jpg") {
+            return loadCGImage(at: event.path)
+        }
+        // Try hardware HEVC extraction from .mp4 chunk
+        if FileManager.default.fileExists(atPath: event.path) {
+            let gen = generator(for: event.path)
+            let t = CMTime(seconds: max(0.0, event.offset ?? 0.0), preferredTimescale: 600)
+            if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+                return cg
+            }
+        }
+        // Fallback for very recent frames inside an open chunk whose first fMP4 fragment hasn't flushed yet
+        if abs(Date().timeIntervalSince1970 - event.ts) < 15.0,
+           FileManager.default.fileExists(atPath: latestPath) {
+            return loadCGImage(at: latestPath)
+        }
+        return nil
+    }
+}
+
+// MARK: - Events & Activity Log Storage
 
 func loadEvents(path: String, sinceTs: Double? = nil) -> [ScreenEvent] {
     guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
@@ -349,10 +529,11 @@ func appendEvent(_ ev: ScreenEvent, to path: String) {
 
 func appendActivityLog(_ ev: ScreenEvent, to path: String) {
     let fname = (ev.path as NSString).lastPathComponent
+    let loc = ev.offset.map { String(format: "%@@%.1fs", fname, $0) } ?? fname
     let focusPart = ev.focusedText.isEmpty ? "" : "\tfocus=\(cleanSnippet(ev.focusedText, limit: 140))"
     let line = String(
-        format: "%@\t%.1f\t[%@]\t%@\tframe=%@%@\n",
-        formatHMS(ev.ts), ev.ts, ev.app, ev.window, fname, focusPart
+        format: "%@\t%.1f\t[%@]\t%@\tchunk=%@%@\n",
+        formatHMS(ev.ts), ev.ts, ev.app, ev.window, loc, focusPart
     )
     if !FileManager.default.fileExists(atPath: path) {
         FileManager.default.createFile(atPath: path, contents: Data())
@@ -364,20 +545,42 @@ func appendActivityLog(_ ev: ScreenEvent, to path: String) {
     }
 }
 
-func pruneRing(config: Config) {
+func pruneRing(config: Config, activeChunkPath: String?) {
     let cutoff = Date().timeIntervalSince1970 - Double(config.ringMinutes * 60)
     let fm = FileManager.default
+    var keptFiles: [(path: String, ts: Double, size: UInt64)] = []
     if let files = try? fm.contentsOfDirectory(atPath: config.ringDir) {
-        for f in files where f.hasSuffix(".jpg") {
-            let base = String(f.dropLast(4))
-            if let ms = Int64(base), Double(ms) / 1000.0 < cutoff {
-                try? fm.removeItem(atPath: (config.ringDir as NSString).appendingPathComponent(f))
+        for f in files where f.hasSuffix(".mp4") || f.hasSuffix(".jpg") {
+            if f == "latest.jpg" { continue }
+            let full = (config.ringDir as NSString).appendingPathComponent(f)
+            if let active = activeChunkPath, full == active { continue }
+            let extLen = f.hasSuffix(".mp4") ? 4 : 4
+            let base = String(f.dropLast(extLen))
+            if let ms = Int64(base) {
+                let ts = Double(ms) / 1000.0
+                if ts < cutoff {
+                    try? fm.removeItem(atPath: full)
+                } else {
+                    let sz = ((try? fm.attributesOfItem(atPath: full))?[.size] as? UInt64) ?? 0
+                    keptFiles.append((full, ts, sz))
+                }
             }
         }
     }
-    // Compact events.jsonl periodically when > 300 KB
+    // Enforce safety disk cap (default 500 MB) by pruning oldest chunks first
+    let maxBytes = UInt64(max(50, config.maxDiskMB)) * 1024 * 1024
+    var totalBytes = keptFiles.reduce(UInt64(0)) { $0 + $1.size }
+    if totalBytes > maxBytes {
+        for item in keptFiles.sorted(by: { $0.ts < $1.ts }) {
+            if totalBytes <= maxBytes { break }
+            try? fm.removeItem(atPath: item.path)
+            totalBytes = totalBytes > item.size ? (totalBytes - item.size) : 0
+        }
+    }
+
+    // Compact events.jsonl periodically when > 600 KB
     let attrs = try? fm.attributesOfItem(atPath: config.eventsPath)
-    if let sz = attrs?[.size] as? UInt64, sz > 300_000 {
+    if let sz = attrs?[.size] as? UInt64, sz > 600_000 {
         let kept = loadEvents(path: config.eventsPath, sinceTs: cutoff)
         let encoder = JSONEncoder()
         var buf = ""
@@ -413,11 +616,7 @@ final class EdgeGlowOverlay {
 
     func setVisible(_ visible: Bool) {
         DispatchQueue.main.async {
-            if visible {
-                self.show()
-            } else {
-                self.hide()
-            }
+            if visible { self.show() } else { self.hide() }
         }
     }
 
@@ -452,12 +651,10 @@ final class EdgeGlowOverlay {
             let w = frame.width
             let h = frame.height
             let glowThick: CGFloat = 28.0
-            // Calm "shield / privacy" cyan-blue vignette
             let cEdge = NSColor(calibratedRed: 0.18, green: 0.72, blue: 0.98, alpha: 0.55).cgColor
             let cMid  = NSColor(calibratedRed: 0.18, green: 0.72, blue: 0.98, alpha: 0.16).cgColor
             let cZero = NSColor(calibratedRed: 0.18, green: 0.72, blue: 0.98, alpha: 0.0).cgColor
 
-            // Top edge (y = h - glowThick .. h in flipped=false AppKit layer coords)
             let top = CAGradientLayer()
             top.frame = CGRect(x: 0, y: h - glowThick, width: w, height: glowThick)
             top.colors = [cEdge, cMid, cZero]
@@ -466,7 +663,6 @@ final class EdgeGlowOverlay {
             top.endPoint = CGPoint(x: 0.5, y: 0.0)
             root.addSublayer(top)
 
-            // Bottom edge
             let bottom = CAGradientLayer()
             bottom.frame = CGRect(x: 0, y: 0, width: w, height: glowThick)
             bottom.colors = [cEdge, cMid, cZero]
@@ -475,7 +671,6 @@ final class EdgeGlowOverlay {
             bottom.endPoint = CGPoint(x: 0.5, y: 1.0)
             root.addSublayer(bottom)
 
-            // Left edge
             let left = CAGradientLayer()
             left.frame = CGRect(x: 0, y: 0, width: glowThick, height: h)
             left.colors = [cEdge, cMid, cZero]
@@ -484,7 +679,6 @@ final class EdgeGlowOverlay {
             left.endPoint = CGPoint(x: 1.0, y: 0.5)
             root.addSublayer(left)
 
-            // Right edge
             let right = CAGradientLayer()
             right.frame = CGRect(x: w - glowThick, y: 0, width: glowThick, height: h)
             right.colors = [cEdge, cMid, cZero]
@@ -493,7 +687,6 @@ final class EdgeGlowOverlay {
             right.endPoint = CGPoint(x: 0.0, y: 0.5)
             root.addSublayer(right)
 
-            // Subtle crisp 2px outer hairline for unmistakable peripheral cue
             let rim = CALayer()
             rim.frame = CGRect(origin: .zero, size: frame.size)
             rim.borderWidth = 2.0
@@ -531,15 +724,20 @@ final class EdgeGlowOverlay {
 
 let globalOverlay = EdgeGlowOverlay()
 
-// MARK: - Global F5 Privacy Toggle Tap (Swallows F5 so macOS Dictation never pops up)
+// MARK: - Global F5 Privacy Toggle & Signals
 
 var globalToggleTap: CFMachPort?
 var globalSilent = false
-// 96 = standard F5 (or Fn+F5), 176 = Apple Silicon MacBook physical F5 (Mic/Dictation key when fnState=0)
+var globalCurrentWriter: HEVCChunkWriter?
+let globalWriterLock = NSLock()
 let kToggleKeyCodes: Set<Int64> = [96, 176]
 
-func isGlowOnActive() -> Bool {
-    FileManager.default.fileExists(atPath: kInvertGlowFlagPath)
+func finalizeActiveWriter() {
+    globalWriterLock.lock()
+    let w = globalCurrentWriter
+    globalCurrentWriter = nil
+    globalWriterLock.unlock()
+    w?.finishSync()
 }
 
 func syncOverlayVisibility() {
@@ -552,35 +750,53 @@ func togglePrivacyPause() {
     setPaused(nextPaused)
     syncOverlayVisibility()
     if nextPaused {
+        DispatchQueue.global(qos: .utility).async { finalizeActiveWriter() }
+    }
+    let parent = getppid()
+    if parent > 1 { kill(parent, SIGUSR1) }
+    if nextPaused {
         playSound("Basso", silent: globalSilent)
-        print("⏸️  [F5] Privacy pause ON — screen capture paused")
+        print("⏸️  [F5] Privacy pause ON — screen + mic paused")
     } else {
         playSound("Tink", silent: globalSilent)
-        print("▶️  [F5] Privacy pause OFF — screen capture resumed")
+        print("▶️  [F5] Privacy pause OFF — screen + mic resumed")
     }
     fflush(stdout)
 }
 
 var globalSigUsr1Source: DispatchSourceSignal?
 var globalSigUsr2Source: DispatchSourceSignal?
+var globalSigTermSource: DispatchSourceSignal?
+var globalSigIntSource: DispatchSourceSignal?
 
-func installToggleSignalHandler() {
+func installSignalHandlers() {
     signal(SIGUSR1, SIG_IGN)
-    let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-    src.setEventHandler {
-        togglePrivacyPause()
-    }
-    src.resume()
-    globalSigUsr1Source = src
+    let s1 = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+    s1.setEventHandler { togglePrivacyPause() }
+    s1.resume()
+    globalSigUsr1Source = s1
 
-    // SIGUSR2 refreshes edge glow visibility when user flips "Glow While Recording" mode
     signal(SIGUSR2, SIG_IGN)
-    let src2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
-    src2.setEventHandler {
-        syncOverlayVisibility()
+    let s2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+    s2.setEventHandler { syncOverlayVisibility() }
+    s2.resume()
+    globalSigUsr2Source = s2
+
+    let shutdown: () -> Void = {
+        finalizeActiveWriter()
+        exit(0)
     }
-    src2.resume()
-    globalSigUsr2Source = src2
+    signal(SIGTERM, SIG_IGN)
+    let st = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+    st.setEventHandler(handler: shutdown)
+    st.resume()
+    globalSigTermSource = st
+
+    signal(SIGINT, SIG_IGN)
+    let si = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
+    si.setEventHandler(handler: shutdown)
+    si.resume()
+    globalSigIntSource = si
 }
 
 func toggleTapCallback(
@@ -598,11 +814,8 @@ func toggleTapCallback(
         if kToggleKeyCodes.contains(kc) {
             if type == .keyDown {
                 let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-                if !isRepeat {
-                    togglePrivacyPause()
-                }
+                if !isRepeat { togglePrivacyPause() }
             }
-            // Swallow both keyDown and keyUp so macOS Dictation does not trigger
             return nil
         }
     }
@@ -613,7 +826,6 @@ func installF5ToggleTap(silent: Bool) {
     globalSilent = silent
     let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
         | CGEventMask(1 << CGEventType.keyUp.rawValue)
-    // Prefer active .defaultTap to swallow F5; fall back to .listenOnly if Accessibility lacks tap permission
     let tap = CGEvent.tapCreate(
         tap: .cgSessionEventTap,
         place: .headInsertEventTap,
@@ -637,7 +849,7 @@ func installF5ToggleTap(silent: Bool) {
     }
 }
 
-// MARK: - Ring Daemon
+// MARK: - Hardware HEVC Ring Daemon
 
 func runRingDaemon(config: Config) {
     try? FileManager.default.createDirectory(atPath: config.ringDir, withIntermediateDirectories: true)
@@ -645,26 +857,27 @@ func runRingDaemon(config: Config) {
 
     if let oldPid = readDaemonPid(), oldPid != getpid() {
         kill(oldPid, SIGTERM)
-        usleep(150_000)
+        usleep(200_000)
     }
     writeDaemonPid()
     setPaused(false)
 
-    // Initialize WindowServer connection as a background accessory (no Dock icon, no focus steal)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     installF5ToggleTap(silent: config.silent)
-    installToggleSignalHandler()
+    installSignalHandlers()
     syncOverlayVisibility()
 
-    print("🖥️  agy-screen (rolling screen + AX ring buffer)")
+    print("🖥️  agy-screen (hardware HEVC .mp4 + AX ring buffer)")
+    print("   Codec:    HEVC (hvc1) fragmented \(Int(config.chunkSeconds))s chunks via Apple Media Engine")
     print("   Rate:     \(config.fps) fps (change-gated diff >= \(config.diffThreshold))")
-    print("   Ring cap: \(config.ringMinutes) min in \(config.ringDir)")
-    print("   Privacy:  Press [F5] anytime to pause/resume capture (cyan edge glow = paused)")
-    print("   Ctrl+C to quit.\n")
+    print("   Ring cap: \(config.ringMinutes) min / \(config.maxDiskMB) MB max in \(config.ringDir)")
+    print("   Privacy:  Press [F5] anytime to pause/resume mic + screen\n")
     fflush(stdout)
 
     let intervalNs = UInt64((1.0 / max(config.fps, 0.1)) * 1_000_000_000)
+    let latestTmp = (config.ringDir as NSString).appendingPathComponent(".latest.tmp.jpg")
+    let latestDst = (config.ringDir as NSString).appendingPathComponent("latest.jpg")
 
     Task.detached(priority: .utility) {
         var lastLuma: [UInt8]? = nil
@@ -675,24 +888,62 @@ func runRingDaemon(config: Config) {
 
         while true {
             let loopStart = Date().timeIntervalSince1970
-            if !isPaused() {
+            // Never call SCShareableContent when Screen Recording permission is missing
+            if !isPaused() && CGPreflightScreenCaptureAccess() {
                 do {
                     let rawImg = try await captureMainDisplayImage()
-                    let scaled = downscaleIfNeeded(rawImg, maxWidth: config.maxWidth)
+                    let scaled = downscaleEven(rawImg, maxWidth: config.maxWidth)
                     let luma = computeTinyLuma(scaled)
                     let ax = captureFrontmostAX()
                     let appWin = "\(ax.app)|\(ax.window)"
                     let diff = lastLuma.map { lumaMAD($0, luma) } ?? 100.0
                     let appChanged = appWin != lastAppWin
 
-                    if diff >= config.diffThreshold || appChanged {
-                        let ts = Date().timeIntervalSince1970
-                        let ms = Int64((ts * 1000.0).rounded())
-                        let path = (config.ringDir as NSString).appendingPathComponent("\(ms).jpg")
-                        if writeJPEG(scaled, to: URL(fileURLWithPath: path), quality: config.jpegQuality) {
+                    let nowTs = Date().timeIntervalSince1970
+
+                    // Rotate chunk if dimensions changed or chunk duration exceeded
+                    let (curW, needRotate): (HEVCChunkWriter?, Bool) = globalWriterLock.withLock {
+                        let w = globalCurrentWriter
+                        let rot = w == nil
+                            || w!.width != scaled.width
+                            || w!.height != scaled.height
+                            || (nowTs - w!.startTs) >= config.chunkSeconds
+                        if rot { globalCurrentWriter = nil }
+                        return (w, rot)
+                    }
+
+                    if needRotate, let oldW = curW {
+                        oldW.finishSync()
+                    }
+
+                    if diff >= config.diffThreshold || appChanged || needRotate {
+                        let activeW: HEVCChunkWriter? = globalWriterLock.withLock {
+                            if globalCurrentWriter == nil {
+                                let ms = Int64((nowTs * 1000.0).rounded())
+                                let chunkPath = (config.ringDir as NSString).appendingPathComponent("\(ms).mp4")
+                                globalCurrentWriter = try? HEVCChunkWriter(
+                                    path: chunkPath,
+                                    startTs: nowTs,
+                                    width: scaled.width,
+                                    height: scaled.height
+                                )
+                            }
+                            return globalCurrentWriter
+                        }
+
+                        if let w = activeW, let offsetSec = w.append(image: scaled, atTs: nowTs) {
+                            // Keep one overwritten latest.jpg for instant <5s live queries
+                            if writeJPEG(scaled, to: URL(fileURLWithPath: latestTmp), quality: 0.72) {
+                                _ = try? FileManager.default.replaceItemAt(
+                                    URL(fileURLWithPath: latestDst),
+                                    withItemAt: URL(fileURLWithPath: latestTmp)
+                                )
+                            }
+
                             let ev = ScreenEvent(
-                                ts: ts,
-                                path: path,
+                                ts: nowTs,
+                                path: w.path,
+                                offset: (offsetSec * 100).rounded() / 100,
                                 app: ax.app,
                                 bundleId: ax.bundleId,
                                 window: ax.window,
@@ -701,12 +952,11 @@ func runRingDaemon(config: Config) {
                                 diff: (diff * 10).rounded() / 10
                             )
                             appendEvent(ev, to: config.eventsPath)
-                            // Write a clean, grep-friendly deduplicated line to activity.log
                             let sig = "\(ax.app)|\(ax.window)|\(ax.focusedText.prefix(60))"
-                            if sig != lastLoggedSig || (ts - lastLoggedTs >= 12.0 && diff >= 8.0) {
+                            if sig != lastLoggedSig || (nowTs - lastLoggedTs >= 12.0 && diff >= 8.0) {
                                 appendActivityLog(ev, to: config.activityLogPath)
                                 lastLoggedSig = sig
-                                lastLoggedTs = ts
+                                lastLoggedTs = nowTs
                             }
                             lastLuma = luma
                             lastAppWin = appWin
@@ -714,11 +964,12 @@ func runRingDaemon(config: Config) {
                     }
 
                     ticks += 1
-                    if ticks % 15 == 0 {
-                        pruneRing(config: config)
+                    if ticks % 20 == 0 {
+                        let curPath = globalWriterLock.withLock { globalCurrentWriter?.path }
+                        pruneRing(config: config, activeChunkPath: curPath)
                     }
                 } catch {
-                    fputs("⚠️  Screen capture error (grant Screen Recording permission): \(error.localizedDescription)\n", stderr)
+                    fputs("⚠️  Screen capture error: \(error.localizedDescription)\n", stderr)
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                 }
             }
@@ -732,7 +983,7 @@ func runRingDaemon(config: Config) {
     app.run()
 }
 
-// MARK: - Query Commands (--status, --timeline, --overview, --frame)
+// MARK: - Query Commands (--status, --timeline, --overview, --frame, --sync-video)
 
 func runStatus(config: Config) {
     if let pid = readDaemonPid() {
@@ -742,15 +993,21 @@ func runStatus(config: Config) {
         print("Daemon:   stopped")
     }
     let fm = FileManager.default
-    let files = (try? fm.contentsOfDirectory(atPath: config.ringDir))?.filter { $0.hasSuffix(".jpg") } ?? []
+    let all = (try? fm.contentsOfDirectory(atPath: config.ringDir)) ?? []
+    let mp4s = all.filter { $0.hasSuffix(".mp4") }
+    let jpgs = all.filter { $0.hasSuffix(".jpg") && $0 != "latest.jpg" }
     var totalBytes: UInt64 = 0
-    for f in files {
+    for f in mp4s + jpgs {
         let p = (config.ringDir as NSString).appendingPathComponent(f)
         if let sz = (try? fm.attributesOfItem(atPath: p))?[.size] as? UInt64 {
             totalBytes += sz
         }
     }
-    print(String(format: "Ring:     %d frames (%.1f MB)", files.count, Double(totalBytes) / (1024 * 1024)))
+    let eventsCount = loadEvents(path: config.eventsPath).filter { fm.fileExists(atPath: $0.path) }.count
+    print(String(
+        format: "Ring:     %d HEVC chunks (%d indexed frames, %.2f MB)",
+        mp4s.count, eventsCount, Double(totalBytes) / (1024 * 1024)
+    ))
     let ax = captureFrontmostAX()
     print("Front:    \(ax.app) — \(ax.window)")
 }
@@ -766,7 +1023,6 @@ func runTimeline(config: Config) {
         return
     }
 
-    // Group contiguous events by (app, window)
     struct Group {
         var startTs: Double
         var endTs: Double
@@ -822,7 +1078,25 @@ func runFrame(config: Config) {
         chosen = events.last!
     }
     fputs("Frame @ \(formatHMS(chosen.ts)) (\(chosen.app) — \(chosen.window))\n", stderr)
-    print(chosen.path)
+    if chosen.path.hasSuffix(".jpg") {
+        print(chosen.path)
+        return
+    }
+    let extractor = FrameExtractorCache(ringDir: config.ringDir)
+    guard let cg = extractor.extract(event: chosen) else {
+        fputs("❌ Failed to decode HEVC frame from \(chosen.path) @ \(chosen.offset ?? 0)s\n", stderr)
+        exit(1)
+    }
+    try? FileManager.default.createDirectory(atPath: config.outDir, withIntermediateDirectories: true)
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyyMMdd-HHmmss"
+    let outPath = (config.outDir as NSString).appendingPathComponent("frame-\(df.string(from: Date(timeIntervalSince1970: chosen.ts))).jpg")
+    guard writeJPEG(cg, to: URL(fileURLWithPath: outPath), quality: 0.82) else {
+        fputs("❌ Failed to write extracted JPEG.\n", stderr)
+        exit(1)
+    }
+    print(outPath)
 }
 
 func lookupAudioTimeBounds(audioPath: String) -> (Double, Double)? {
@@ -892,22 +1166,41 @@ func runSyncVideo(config: Config) {
         exit(1)
     }
 
-    // Grab the frame active right at startTs (latest frame <= startTs), plus all frames inside (startTs, endTs]
-    var timelineFrames: [(path: String, ts: Double)] = []
+    var selected: [(ev: ScreenEvent, ts: Double)] = []
     if let anchor = allEvents.last(where: { $0.ts <= startTs }) {
-        timelineFrames.append((anchor.path, startTs))
+        selected.append((anchor, startTs))
     }
     for ev in allEvents where ev.ts > startTs && ev.ts <= endTs {
-        timelineFrames.append((ev.path, ev.ts))
+        selected.append((ev, ev.ts))
     }
-    if timelineFrames.isEmpty {
-        // Fallback to closest frame to midpoint
+    if selected.isEmpty {
         let mid = (startTs + endTs) / 2.0
         let closest = allEvents.min(by: { abs($0.ts - mid) < abs($1.ts - mid) })!
-        timelineFrames.append((closest.path, startTs))
+        selected.append((closest, startTs))
     }
 
-    // Build ffmpeg concat list with exact inter-frame durations aligned to wall-clock audio
+    // Extract keyframes into a temp dir so HEVC chunks + legacy JPEGs work seamlessly
+    let tmpDir = "/tmp/agy-sync-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+    let extractor = FrameExtractorCache(ringDir: config.ringDir)
+    var timelineFrames: [(path: String, ts: Double)] = []
+    for (idx, item) in selected.enumerated() {
+        if item.ev.path.hasSuffix(".jpg") {
+            timelineFrames.append((item.ev.path, item.ts))
+        } else if let cg = extractor.extract(event: item.ev) {
+            let tmpJpg = "\(tmpDir)/f-\(idx).jpg"
+            if writeJPEG(cg, to: URL(fileURLWithPath: tmpJpg), quality: 0.78) {
+                timelineFrames.append((tmpJpg, item.ts))
+            }
+        }
+    }
+    guard !timelineFrames.isEmpty else {
+        fputs("❌ Could not decode any frames for [\(startTs)..\(endTs)].\n", stderr)
+        exit(1)
+    }
+
     var concatLines = ""
     for idx in 0..<timelineFrames.count {
         let cur = timelineFrames[idx]
@@ -917,14 +1210,12 @@ func runSyncVideo(config: Config) {
         concatLines += "file '\(escaped)'\n"
         concatLines += String(format: "duration %.3f\n", dur)
     }
-    // Repeat final frame per ffmpeg concat demuxer requirement
     let lastEscaped = timelineFrames.last!.path.replacingOccurrences(of: "'", with: "'\\''")
     concatLines += "file '\(lastEscaped)'\n"
 
     try? FileManager.default.createDirectory(atPath: config.outDir, withIntermediateDirectories: true)
-    let listPath = "/tmp/agy-screen-concat-\(getpid()).txt"
+    let listPath = "\(tmpDir)/concat.txt"
     try? concatLines.write(toFile: listPath, atomically: true, encoding: .utf8)
-    defer { try? FileManager.default.removeItem(atPath: listPath) }
 
     let df = DateFormatter()
     df.locale = Locale(identifier: "en_US_POSIX")
@@ -975,7 +1266,6 @@ func runOverview(config: Config) {
     }
 
     let maxTiles = max(1, config.cols * config.rows)
-    // Pick representative keyframes evenly across time, preferring high-diff moments in each bucket
     var selected: [ScreenEvent] = []
     if events.count <= maxTiles {
         selected = events
@@ -996,7 +1286,6 @@ func runOverview(config: Config) {
     let cols = min(config.cols, selected.count)
     let rows = (selected.count + cols - 1) / cols
     let pad = cols >= 6 ? 6 : 12
-    // Auto-scale tile size to keep total canvas width <= ~1720px even for 36-60 tile dense mosaics!
     let targetMaxW = 1720
     let tileW = min(420, max(160, (targetMaxW - pad * (cols + 1)) / max(1, cols)))
     let tileH = max(100, Int((Double(tileW) * 0.625).rounded()))
@@ -1018,10 +1307,11 @@ func runOverview(config: Config) {
         bitsPerPixel: 0
     )!
 
+    let extractor = FrameExtractorCache(ringDir: config.ringDir)
+
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
 
-    // Dark slate background
     NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0).setFill()
     NSRect(x: 0, y: 0, width: canvasW, height: canvasH).fill()
 
@@ -1038,11 +1328,9 @@ func runOverview(config: Config) {
         let col = idx % cols
         let row = idx / cols
         let x = pad + col * (tileW + pad)
-        // Flip Y so row 0 is at the top
         let cellTop = canvasH - pad - row * (tileH + headerH + pad)
         let imgY = cellTop - headerH - tileH
 
-        // Header bar
         let headerRect = NSRect(x: x, y: cellTop - headerH, width: tileW, height: headerH)
         NSColor(calibratedRed: 0.12, green: 0.14, blue: 0.19, alpha: 1.0).setFill()
         headerRect.fill()
@@ -1057,12 +1345,11 @@ func runOverview(config: Config) {
             (winStr as NSString).draw(at: NSPoint(x: x + 6, y: cellTop - 31), withAttributes: subAttrs)
         }
 
-        // Draw screenshot preserving aspect ratio inside tile
         let tileRect = NSRect(x: x, y: imgY, width: tileW, height: tileH)
         NSColor(calibratedRed: 0.02, green: 0.02, blue: 0.03, alpha: 1.0).setFill()
         tileRect.fill()
 
-        if let cgImg = loadCGImage(at: ev.path) {
+        if let cgImg = extractor.extract(event: ev) {
             let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
             let imgAspect = Double(cgImg.width) / max(1.0, Double(cgImg.height))
             let boxAspect = Double(tileW) / Double(tileH)
@@ -1077,7 +1364,6 @@ func runOverview(config: Config) {
             nsImg.draw(in: drawRect)
         }
 
-        // Crisp subtle border
         NSColor(calibratedRed: 0.25, green: 0.30, blue: 0.40, alpha: 0.8).setStroke()
         let border = NSBezierPath(rect: NSRect(x: x, y: imgY, width: tileW, height: tileH + headerH))
         border.lineWidth = 1.0
@@ -1094,7 +1380,8 @@ func runOverview(config: Config) {
     if let pngData = rep.representation(using: .png, properties: [:]) {
         try? pngData.write(to: URL(fileURLWithPath: outPath))
         for (idx, ev) in selected.enumerated() {
-            fputs(String(format: "[F%d] %@ (ts=%.1f) %@ — %@ -> %@\n", idx + 1, formatHMS(ev.ts), ev.ts, ev.app, ev.window, ev.path), stderr)
+            let loc = ev.offset.map { String(format: "%@@%.1fs", (ev.path as NSString).lastPathComponent, $0) } ?? ev.path
+            fputs(String(format: "[F%d] %@ (ts=%.1f) %@ — %@ -> %@\n", idx + 1, formatHMS(ev.ts), ev.ts, ev.app, ev.window, loc), stderr)
         }
         print(outPath)
     } else {
@@ -1107,26 +1394,28 @@ func runOverview(config: Config) {
 
 func printHelp() {
     print("""
-    agy-screen — Zero-ML Rolling Screen + AX Ring Buffer for Antigravity
+    agy-screen — Zero-ML Hardware HEVC (.mp4) + AX Ring Buffer for Antigravity
 
     Usage:
-      agy-screen --ring [options]         Start continuous change-gated screen + AX ring daemon (F5 toggles privacy pause)
-      agy-screen --status                 Show daemon status, ring stats, and current frontmost app/window
+      agy-screen --ring [options]         Start continuous change-gated HEVC + AX ring daemon (F5 toggles privacy pause)
+      agy-screen --status                 Show daemon status, HEVC chunk stats, and current frontmost app/window
       agy-screen --timeline [--last 180]  Print compact grouped activity timeline with AX focus metadata
-      agy-screen --overview [--last 180]  Render a visual contact-sheet PNG (default 4x2 keyframes) and print its path
-      agy-screen --frame [--at <ts>]      Print path to exact JPEG frame closest to <ts> (or latest)
+      agy-screen --overview [--last 180]  Render a visual contact-sheet PNG (default 4x2; supports 6x5 dense mosaic)
+      agy-screen --frame [--at <ts>]      Extract exact 1440px JPEG frame closest to <ts> (or latest)
       agy-screen --sync-video --audio <m4a> [--from <ts> --to <ts>]
                                           Lazily mux wall-clock aligned screen frames + audio into a tiny .mp4
-      agy-screen --ax                     Dump compact Accessibility outline of current frontmost window
+      agy-screen --ax                     Dump compact Accessibility outline (with deep DOM for Chrome/Electron)
       agy-screen --stop-daemon            Stop the running --ring daemon
 
     Options:
-      --fps <N>            Polling rate in fps (default: 0.5 = every 2s)
-      --ring-minutes <N>   Max ring buffer length in minutes (default: 10)
-      --last <sec>         Window in seconds for --timeline / --overview (default: 180)
-      --at <ts>            Unix timestamp for --frame
+      --fps <N>             Polling rate in fps (default: 0.5 = every 2s)
+      --chunk-sec <N>       HEVC .mp4 chunk length in seconds (default: 60)
+      --ring-minutes <N>    Max ring buffer length in minutes (default: 180 = 3h)
+      --max-disk-mb <N>     Safety disk cap in MB (default: 500)
+      --last <sec>          Window in seconds for --timeline / --overview (default: 180)
+      --at <ts>             Unix timestamp for --frame
       --cols <N> --rows <N> Contact-sheet grid size for --overview (default: 4x2)
-      --silent             Disable F5 pause/resume feedback sounds
+      --silent              Disable F5 pause/resume feedback sounds
     """)
 }
 
@@ -1145,20 +1434,24 @@ while i < args.count {
     case "--ax": cfg.mode = .ax
     case "--stop-daemon": cfg.mode = .stopDaemon
     case "--silent": cfg.silent = true
-    case "--audio":
-        i += 1; if i < args.count { cfg.audioPath = args[i] }
-    case "--from":
-        i += 1; if i < args.count, let v = Double(args[i]) { cfg.fromTs = v }
-    case "--to":
-        i += 1; if i < args.count, let v = Double(args[i]) { cfg.toTs = v }
     case "--fps":
         i += 1; if i < args.count, let v = Double(args[i]) { cfg.fps = v }
+    case "--chunk-sec":
+        i += 1; if i < args.count, let v = Double(args[i]) { cfg.chunkSeconds = max(10, v) }
     case "--ring-minutes":
         i += 1; if i < args.count, let v = Int(args[i]) { cfg.ringMinutes = max(1, v) }
+    case "--max-disk-mb":
+        i += 1; if i < args.count, let v = Int(args[i]) { cfg.maxDiskMB = max(50, v) }
     case "--last":
         i += 1; if i < args.count, let v = Double(args[i]) { cfg.lastSeconds = max(5, v) }
     case "--at":
         i += 1; if i < args.count, let v = Double(args[i]) { cfg.atTs = v }
+    case "--from":
+        i += 1; if i < args.count, let v = Double(args[i]) { cfg.fromTs = v }
+    case "--to":
+        i += 1; if i < args.count, let v = Double(args[i]) { cfg.toTs = v }
+    case "--audio":
+        i += 1; if i < args.count { cfg.audioPath = args[i] }
     case "--cols":
         i += 1; if i < args.count, let v = Int(args[i]) { cfg.cols = max(1, v) }
     case "--rows":

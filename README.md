@@ -10,7 +10,7 @@ Built around the **Bitter Lesson** for multimodal harnesses: instead of heavy OC
 |---|---|---|---|
 | `app/` | `AgySense.app` | Menu-bar only (`LSUIElement`) | Headless singleton supervisor that owns one global `agy-ptt` + `agy-screen` daemon inside a single macOS `.app` bundle for clean one-time TCC permissions across all sessions. |
 | `audio/` | `agy-ptt` | ~10 MB RAM, <0.5% CPU | Continuous 10-min 16kHz mono PCM ring buffer (~19 MB on disk). Tap `Right ⌘` (`<0.4s`) as Voice Enter or hold (`≥0.4s`) for PTT; random-access `--timeline`, `--thumbnail`, `--slice`, `--expand`. |
-| `screen/` | `agy-screen` | ~12 MB RAM, ~0% CPU | Change-gated `ScreenCaptureKit` + `AXUIElement` ring buffer (~10 min). Press `F5` for zero-CPU click-through cyan edge-glow privacy pause. Grep-friendly `activity.log`, deep-DOM `--ax`, adaptive `--overview` mosaic, exact `--frame --at <ts>`, and lazy `--sync-video`. |
+| `screen/` | `agy-screen` | ~12 MB RAM, ~0% CPU | Change-gated `ScreenCaptureKit` + `AXUIElement` ring buffer encoded as **60s hardware HEVC (`.mp4`) fragmented chunks** (3h / 500 MB cap). Press `F5` for mic+screen privacy pause with zero-CPU cyan edge glow. Grep-friendly `activity.log`, deep-DOM `--ax`, adaptive `--overview` mosaic, hardware `--frame --at <ts>`, and lazy `--sync-video`. |
 
 ## Quick Start
 

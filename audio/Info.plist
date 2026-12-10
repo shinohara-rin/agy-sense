@@ -6,6 +6,8 @@
     <string>dev.rin.agy-ptt</string>
     <key>CFBundleName</key>
     <string>agy-ptt</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>agy-ptt uses on-device Apple Speech Recognition as an optional lightweight audio thumbnail index.</string>
 </dict>

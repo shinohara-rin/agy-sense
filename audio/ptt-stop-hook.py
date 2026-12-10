@@ -33,7 +33,8 @@ def main() -> None:
         print("{}")
         return
 
-    need_daemon = not is_running(r"agy-ptt --(ring|daemon)")
+    privacy_paused = os.path.exists("/tmp/agy-screen-paused")
+    need_daemon = (not privacy_paused) and (not is_running(r"agy-ptt --(ring|daemon)"))
     need_watcher = not is_running(f"agy-ptt --wait-next --session {conv_id}")
 
     if not need_daemon and not need_watcher:
