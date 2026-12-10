@@ -6,13 +6,19 @@ APP_BUNDLE="${ROOT}/AgySense.app"
 MACOS_DIR="${APP_BUNDLE}/Contents/MacOS"
 BIN_DIR="${HOME}/.local/bin"
 
-mkdir -p "${MACOS_DIR}" "${BIN_DIR}"
+mkdir -p "${MACOS_DIR}" "${APP_BUNDLE}/Contents/Resources" "${BIN_DIR}"
 cp "${ROOT}/app/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+if [ -f "${ROOT}/app/AppIcon.icns" ]; then
+  cp "${ROOT}/app/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+fi
 
 echo "Building AgySense menu-bar supervisor..."
 swiftc -O -target arm64-apple-macos14.0 "${ROOT}/app/AgySenseApp.swift" \
   -o "${MACOS_DIR}/AgySense" \
-  -framework AppKit
+  -framework AppKit \
+  -framework AVFoundation \
+  -framework ApplicationServices \
+  -framework CoreGraphics
 
 echo "Building agy-ptt..."
 swiftc -O -target arm64-apple-macos14.0 "${ROOT}/audio/main.swift" \

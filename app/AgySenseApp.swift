@@ -1,4 +1,7 @@
+import AVFoundation
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import Foundation
 
 // AgySense — Headless Menu-Bar Singleton Supervisor (LSUIElement = true)
@@ -13,18 +16,33 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     private var screenEnabled = true
     private var isQuitting = false
 
+    private var lastMicOK = false
+    private var lastScreenOK = false
+    private var lastAxOK = false
+
     private var statusHeaderItem: NSMenuItem!
     private var audioStatsItem: NSMenuItem!
     private var screenStatsItem: NSMenuItem!
     private var ownerItem: NSMenuItem!
+    private var permSeparatorItem: NSMenuItem!
+    private var permMicItem: NSMenuItem!
+    private var permScreenItem: NSMenuItem!
+    private var permAxItem: NSMenuItem!
+    private var revealAppItem: NSMenuItem!
     private var pauseScreenItem: NSMenuItem!
+    private var invertGlowItem: NSMenuItem!
     private var toggleAudioItem: NSMenuItem!
     private var toggleScreenItem: NSMenuItem!
     private var refreshTimer: Timer?
+    private let kInvertGlowKey = "glowOnActive"
+    private let kInvertGlowPath = "/tmp/agy-screen-glow-on-active"
 
     private var macOSDir: String {
         Bundle.main.executableURL?.deletingLastPathComponent().path
             ?? (CommandLine.arguments[0] as NSString).deletingLastPathComponent
+    }
+    private var appBundleURL: URL {
+        Bundle.main.bundleURL
     }
     private var pttBin: String { (macOSDir as NSString).appendingPathComponent("agy-ptt") }
     private var screenBin: String { (macOSDir as NSString).appendingPathComponent("agy-screen") }
@@ -44,7 +62,21 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         try? FileManager.default.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+        syncInvertGlowFlagFile()
         setupStatusBar()
+
+        // Snapshot initial permission states
+        lastMicOK = isMicGranted()
+        lastScreenOK = CGPreflightScreenCaptureAccess()
+        lastAxOK = AXIsProcessTrusted()
+
+        // Gently prompt Microphone if undetermined on first run
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                DispatchQueue.main.async { self?.updateUI() }
+            }
+        }
+
         startAudioDaemon()
         startScreenDaemon()
         updateUI()
@@ -58,6 +90,18 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         isQuitting = true
         stopAudioDaemon()
         stopScreenDaemon()
+    }
+
+    // MARK: - Permission Checks
+
+    private func isMicGranted() -> Bool {
+        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
+    private func openPrivacyPane(_ anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: - Menu Bar UI (No Windows, Status Item Only)
@@ -82,11 +126,35 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         ownerItem.isEnabled = false
         menu.addItem(ownerItem)
 
+        // Permissions section (live status lights + 1-click System Settings deep links)
+        permSeparatorItem = NSMenuItem.separator()
+        menu.addItem(permSeparatorItem)
+
+        permMicItem = NSMenuItem(title: "Permissions: Microphone", action: #selector(onGrantMic), keyEquivalent: "")
+        permMicItem.target = self
+        menu.addItem(permMicItem)
+
+        permScreenItem = NSMenuItem(title: "Permissions: Screen Recording", action: #selector(onGrantScreen), keyEquivalent: "")
+        permScreenItem.target = self
+        menu.addItem(permScreenItem)
+
+        permAxItem = NSMenuItem(title: "Permissions: Accessibility", action: #selector(onGrantAx), keyEquivalent: "")
+        permAxItem.target = self
+        menu.addItem(permAxItem)
+
+        revealAppItem = NSMenuItem(title: "Reveal AgySense.app in Finder (drag into Settings)", action: #selector(onRevealApp), keyEquivalent: "")
+        revealAppItem.target = self
+        menu.addItem(revealAppItem)
+
         menu.addItem(NSMenuItem.separator())
 
         pauseScreenItem = NSMenuItem(title: "Pause Screen Capture (F5)", action: #selector(onToggleScreenPause), keyEquivalent: "")
         pauseScreenItem.target = self
         menu.addItem(pauseScreenItem)
+
+        invertGlowItem = NSMenuItem(title: "Edge Glow When Active (Invert)", action: #selector(onToggleInvertGlow), keyEquivalent: "")
+        invertGlowItem.target = self
+        menu.addItem(invertGlowItem)
 
         toggleAudioItem = NSMenuItem(title: "Audio Ring (Right ⌘)", action: #selector(onToggleAudio), keyEquivalent: "")
         toggleAudioItem.target = self
@@ -119,10 +187,12 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    private func setStatusIcon(paused: Bool, active: Bool) {
+    private func setStatusIcon(paused: Bool, active: Bool, needsPerms: Bool) {
         guard let btn = statusItem.button else { return }
         let symbolName: String
-        if !active {
+        if needsPerms {
+            symbolName = "exclamationmark.circle.fill"
+        } else if !active {
             symbolName = "waveform.circle"
         } else if paused {
             symbolName = "eye.slash.circle.fill"
@@ -134,7 +204,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
             btn.image = img
             btn.title = ""
         } else {
-            btn.title = paused ? "⏸" : "◉"
+            btn.title = needsPerms ? "⚠" : (paused ? "⏸" : "◉")
         }
     }
 
@@ -216,7 +286,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         screenProc = nil
     }
 
-    // MARK: - Live Status Refresh
+    // MARK: - Live Status Refresh & Auto-Heal on Permission Grant
 
     private func dirStats(_ path: String, ext: String) -> (Int, Double) {
         let fm = FileManager.default
@@ -234,13 +304,48 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateUI() {
+        let micOK = isMicGranted()
+        let screenOK = CGPreflightScreenCaptureAccess()
+        let axOK = AXIsProcessTrusted()
+
+        // Auto-restart child daemon the instant a missing permission turns green!
+        if (!lastMicOK && micOK) || (!lastAxOK && axOK) {
+            if audioEnabled { startAudioDaemon() }
+        }
+        if (!lastScreenOK && screenOK) || (!lastAxOK && axOK) {
+            if screenEnabled { startScreenDaemon() }
+        }
+        lastMicOK = micOK
+        lastScreenOK = screenOK
+        lastAxOK = axOK
+
+        let allPermsOK = micOK && screenOK && axOK
+
+        permMicItem.title = micOK ? "✅ Microphone" : "⚠️ Microphone — Click to Grant"
+        permMicItem.isEnabled = !micOK
+
+        permScreenItem.title = screenOK ? "✅ Screen Recording" : "⚠️ Screen Recording — Click to Grant"
+        permScreenItem.isEnabled = !screenOK
+
+        permAxItem.title = axOK ? "✅ Accessibility (Right ⌘ / F5 / AX)" : "⚠️ Accessibility — Click to Grant"
+        permAxItem.isEnabled = !axOK
+
+        // Keep menu ultra-clean once all permissions are granted (only show missing ones + reveal helper when needed)
+        permSeparatorItem.isHidden = allPermsOK
+        permMicItem.isHidden = allPermsOK
+        permScreenItem.isHidden = allPermsOK
+        permAxItem.isHidden = allPermsOK
+        revealAppItem.isHidden = allPermsOK
+
         let audioAlive = audioProc?.isRunning == true
         let screenAlive = screenProc?.isRunning == true
         let screenPaused = FileManager.default.fileExists(atPath: "/tmp/agy-screen-paused")
 
-        setStatusIcon(paused: screenPaused, active: audioAlive || screenAlive)
+        setStatusIcon(paused: screenPaused, active: audioAlive || screenAlive, needsPerms: !allPermsOK)
 
-        if !audioAlive && !screenAlive {
+        if !allPermsOK {
+            statusHeaderItem.title = "AgySense — Permissions Needed"
+        } else if !audioAlive && !screenAlive {
             statusHeaderItem.title = "AgySense — Stopped"
         } else if screenPaused {
             statusHeaderItem.title = "AgySense — Privacy Pause (F5)"
@@ -271,11 +376,58 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
 
         pauseScreenItem.title = screenPaused ? "Resume Screen Capture (F5)" : "Pause Screen Capture (F5)"
         pauseScreenItem.isEnabled = screenAlive
+        invertGlowItem.state = UserDefaults.standard.bool(forKey: kInvertGlowKey) ? .on : .off
         toggleAudioItem.state = audioEnabled ? .on : .off
         toggleScreenItem.state = screenEnabled ? .on : .off
     }
 
+    // MARK: - Permission Actions
+
+    @objc private func onGrantMic() {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                DispatchQueue.main.async { self?.updateUI() }
+            }
+        } else {
+            openPrivacyPane("Privacy_Microphone")
+        }
+    }
+
+    @objc private func onGrantScreen() {
+        _ = CGRequestScreenCaptureAccess()
+        openPrivacyPane("Privacy_ScreenCapture")
+    }
+
+    @objc private func onGrantAx() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        openPrivacyPane("Privacy_Accessibility")
+    }
+
+    @objc private func onRevealApp() {
+        NSWorkspace.shared.activateFileViewerSelecting([appBundleURL])
+    }
+
     // MARK: - Menu Actions
+
+    private func syncInvertGlowFlagFile() {
+        let onActive = UserDefaults.standard.bool(forKey: kInvertGlowKey)
+        if onActive {
+            try? "1\n".write(toFile: kInvertGlowPath, atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(atPath: kInvertGlowPath)
+        }
+    }
+
+    @objc private func onToggleInvertGlow() {
+        let next = !UserDefaults.standard.bool(forKey: kInvertGlowKey)
+        UserDefaults.standard.set(next, forKey: kInvertGlowKey)
+        syncInvertGlowFlagFile()
+        if let pid = screenProc?.processIdentifier, screenProc?.isRunning == true {
+            kill(pid, SIGUSR2)
+        }
+        updateUI()
+    }
 
     @objc private func onToggleScreenPause() {
         if let pid = screenProc?.processIdentifier, screenProc?.isRunning == true {

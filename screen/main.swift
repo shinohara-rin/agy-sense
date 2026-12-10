@@ -51,6 +51,7 @@ struct Config {
 
 let kDaemonPidPath = "/tmp/agy-screen-daemon.pid"
 let kPausedFlagPath = "/tmp/agy-screen-paused"
+let kInvertGlowFlagPath = "/tmp/agy-screen-glow-on-active"
 
 struct ScreenEvent: Codable {
     let ts: Double
@@ -537,21 +538,31 @@ var globalSilent = false
 // 96 = standard F5 (or Fn+F5), 176 = Apple Silicon MacBook physical F5 (Mic/Dictation key when fnState=0)
 let kToggleKeyCodes: Set<Int64> = [96, 176]
 
+func isGlowOnActive() -> Bool {
+    FileManager.default.fileExists(atPath: kInvertGlowFlagPath)
+}
+
+func syncOverlayVisibility() {
+    let shouldShow = isGlowOnActive() ? !isPaused() : isPaused()
+    globalOverlay.setVisible(shouldShow)
+}
+
 func togglePrivacyPause() {
     let nextPaused = !isPaused()
     setPaused(nextPaused)
-    globalOverlay.setVisible(nextPaused)
+    syncOverlayVisibility()
     if nextPaused {
         playSound("Basso", silent: globalSilent)
-        print("⏸️  [F5] Privacy pause ON — screen capture paused (edge glow ON)")
+        print("⏸️  [F5] Privacy pause ON — screen capture paused")
     } else {
         playSound("Tink", silent: globalSilent)
-        print("▶️  [F5] Privacy pause OFF — screen capture resumed (edge glow OFF)")
+        print("▶️  [F5] Privacy pause OFF — screen capture resumed")
     }
     fflush(stdout)
 }
 
 var globalSigUsr1Source: DispatchSourceSignal?
+var globalSigUsr2Source: DispatchSourceSignal?
 
 func installToggleSignalHandler() {
     signal(SIGUSR1, SIG_IGN)
@@ -561,6 +572,15 @@ func installToggleSignalHandler() {
     }
     src.resume()
     globalSigUsr1Source = src
+
+    // SIGUSR2 refreshes edge glow visibility when user flips "Glow While Recording" mode
+    signal(SIGUSR2, SIG_IGN)
+    let src2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+    src2.setEventHandler {
+        syncOverlayVisibility()
+    }
+    src2.resume()
+    globalSigUsr2Source = src2
 }
 
 func toggleTapCallback(
@@ -635,6 +655,7 @@ func runRingDaemon(config: Config) {
     app.setActivationPolicy(.accessory)
     installF5ToggleTap(silent: config.silent)
     installToggleSignalHandler()
+    syncOverlayVisibility()
 
     print("🖥️  agy-screen (rolling screen + AX ring buffer)")
     print("   Rate:     \(config.fps) fps (change-gated diff >= \(config.diffThreshold))")
