@@ -13,6 +13,80 @@ let kSamplesPerChunk: Int = Int(kSampleRate * kChunkSeconds)
 
 // MARK: - Config
 
+// MARK: - Default Paths & Hotkey Config
+
+func defaultSenseRootDir() -> String {
+    if let env = ProcessInfo.processInfo.environment["AGY_SENSE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !env.isEmpty {
+        return (env as NSString).expandingTildeInPath
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/AgySense"
+}
+
+func excludeFromBackup(path: String) {
+    var url = URL(fileURLWithPath: path)
+    var rv = URLResourceValues()
+    rv.isExcludedFromBackup = true
+    try? url.setResourceValues(rv)
+}
+
+let kNormalizedModifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+
+func modifierFlagMask(for keyCode: Int64) -> CGEventFlags? {
+    switch keyCode {
+    case 54, 55: return .maskCommand
+    case 56, 60: return .maskShift
+    case 58, 61: return .maskAlternate
+    case 59, 62: return .maskControl
+    case 63: return .maskSecondaryFn
+    default: return nil
+    }
+}
+
+struct CustomHotkey: Equatable {
+    var keyCode: Int64
+    var modifiers: UInt64
+    var isModifierOnly: Bool
+    var label: String
+
+    static let defaultRightCommand = CustomHotkey(
+        keyCode: 54,
+        modifiers: 0,
+        isModifierOnly: true,
+        label: "Right ⌘"
+    )
+
+    static func from(triggerKey: TriggerKey) -> CustomHotkey {
+        CustomHotkey(
+            keyCode: triggerKey.keyCode,
+            modifiers: 0,
+            isModifierOnly: true,
+            label: triggerKey.shortLabel
+        )
+    }
+}
+
+func agyConfigFilePath() -> String {
+    FileManager.default.homeDirectoryForCurrentUser.path + "/.config/agy-sense/config.json"
+}
+
+func loadHotkeyConfig() -> CustomHotkey {
+    let path = agyConfigFilePath()
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let hk = root["hotkey"] as? [String: Any],
+          let kcNum = hk["key_code"] as? NSNumber else {
+        return .defaultRightCommand
+    }
+    let keyCode = kcNum.int64Value
+    let mods = (hk["modifiers"] as? NSNumber)?.uint64Value ?? 0
+    let isModOnly = (hk["is_modifier_only"] as? Bool) ?? (modifierFlagMask(for: keyCode) != nil && mods == 0)
+    let label = (hk["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let finalLabel = (label?.isEmpty == false) ? label! : "Key \(keyCode)"
+    let normMods = isModOnly ? 0 : CGEventFlags(rawValue: mods).intersection(kNormalizedModifierMask).rawValue
+    return CustomHotkey(keyCode: keyCode, modifiers: normMods, isModifierOnly: isModOnly, label: finalLabel)
+}
+
 enum TriggerKey: String {
     case rightOption = "right-option"
     case rightCommand = "right-command"
@@ -34,6 +108,15 @@ enum TriggerKey: String {
         case .rightCommand: return .maskCommand
         case .rightControl: return .maskControl
         case .fn: return .maskSecondaryFn
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .rightOption: return "Right ⌥"
+        case .rightCommand: return "Right ⌘"
+        case .rightControl: return "Right ⌃"
+        case .fn: return "Fn"
         }
     }
 
@@ -71,6 +154,12 @@ enum AsrBackend: String {
     case apple = "apple"
 }
 
+enum AudioSource: String {
+    case mic = "mic"
+    case system = "system"
+    case mix = "mix"
+}
+
 enum SubmitMode {
     case none
     case enter
@@ -80,9 +169,12 @@ enum SubmitMode {
 struct Config {
     var mode: Mode = .ring
     var key: TriggerKey = .rightCommand
-    var baseDir: String = FileManager.default.homeDirectoryForCurrentUser.path + "/Desktop/agy-ptt"
+    var keyExplicitlySet: Bool = false
+    var hotkey: CustomHotkey = .defaultRightCommand
+    var baseDir: String = defaultSenseRootDir() + "/audio"
     var outputDir: String = ""
     var ringDir: String = ""
+    var systemRingDir: String = ""
     var inboxPath: String = ""
     var sessionId: String = "default"
     var prefix: String = "🎙️ "
@@ -94,6 +186,7 @@ struct Config {
     var timeoutSeconds: TimeInterval = 0
     var silent: Bool = false
     var useWav: Bool = false
+    var pathsOnly: Bool = false
     var minDuration: TimeInterval = 0.35
     var ringMinutes: Int = 10
     var tapThreshold: TimeInterval = 0.40
@@ -102,6 +195,7 @@ struct Config {
     var maxCommitLookback: TimeInterval = 120.0
 
     // Query / slice / thumbnail options
+    var audioSource: AudioSource = .mic
     var lastSeconds: TimeInterval = 60.0
     var fromTs: TimeInterval? = nil
     var toTs: TimeInterval? = nil
@@ -115,6 +209,7 @@ struct Config {
     mutating func finalizePaths() {
         if outputDir.isEmpty { outputDir = baseDir + "/clips" }
         if ringDir.isEmpty { ringDir = baseDir + "/ring" }
+        if systemRingDir.isEmpty { systemRingDir = baseDir + "/system-ring" }
         if inboxPath.isEmpty { inboxPath = baseDir + "/inbox.jsonl" }
     }
 }
@@ -206,12 +301,16 @@ func printHelp() {
       --paste-ring          In --ring mode, always paste "🎙️ <path>" into focused box (restores clipboard)
       --no-smart-paste      In --ring mode, never auto-paste to browser / when no session owns focus
       --send                After pasting in --ring mode, also press Return
-      --send-cmd-enter      After pasting in --ring mode, also press Cmd+Return (e.g. Plannotator Inbox)
+      --send-cmd-enter      After pasting in --ring mode, also press Cmd+Return (e.g. web chat apps)
       --ring-minutes <N>    Max rolling ring buffer length in minutes (default: 10 ≈ 19 MB)
-      --dir <path>          Clips directory (default: ~/Desktop/agy-ptt/clips)
-      --ring-dir <path>     Ring buffer directory (default: ~/Desktop/agy-ptt/ring)
-      --inbox <path>        Inbox JSONL path (default: ~/Desktop/agy-ptt/inbox.jsonl)
+      --dir <path>          Clips directory (default: <AGY_SENSE_DIR>/audio/clips)
+      --ring-dir <path>     Ring buffer directory (default: <AGY_SENSE_DIR>/audio/ring)
+      --inbox <path>        Inbox JSONL path (default: <AGY_SENSE_DIR>/audio/inbox.jsonl)
+                            (AGY_SENSE_DIR defaults to ~/Library/Application Support/AgySense)
       --session <id>        Session/conversation ID for cursor & active marker
+      --paths-only          In --wait-next, print only .m4a paths without hot [activity]/[frame]/[asr] context
+      --source <src>        Audio source for --timeline/--thumbnail/--slice: mic (default), system, mix
+      --system-ring-dir <p> System audio ring directory (default: <AGY_SENSE_DIR>/audio/system-ring)
       --timeout <sec>       Optional timeout in seconds for --once / --wait-next
       --asr <backend>       ASR thumbnail backend: auto (default: sensevoice->paraformer->apple), sensevoice, paraformer, apple
       --asr-locale <id>     Locale for Apple Speech backend (default: system locale)
@@ -311,6 +410,19 @@ func parseArgs() -> Config {
             i += 1
             guard i < args.count else { fputs("Missing --session\n", stderr); exit(1) }
             cfg.sessionId = args[i]
+        case "--paths-only":
+            cfg.pathsOnly = true
+        case "--source":
+            i += 1
+            guard i < args.count, let src = AudioSource(rawValue: args[i].lowercased()) else {
+                fputs("Invalid --source. Choices: mic, system, mix\n", stderr)
+                exit(1)
+            }
+            cfg.audioSource = src
+        case "--system-ring-dir":
+            i += 1
+            guard i < args.count else { fputs("Missing --system-ring-dir\n", stderr); exit(1) }
+            cfg.systemRingDir = (args[i] as NSString).expandingTildeInPath
         case "--ring-minutes":
             i += 1
             guard i < args.count, let m = Int(args[i]), m >= 1 else {
@@ -371,6 +483,8 @@ func parseArgs() -> Config {
                 exit(1)
             }
             cfg.key = k
+            cfg.keyExplicitlySet = true
+            cfg.hotkey = CustomHotkey.from(triggerKey: k)
         case "--dir":
             i += 1
             guard i < args.count else { fputs("Missing --dir\n", stderr); exit(1) }
@@ -394,6 +508,9 @@ func parseArgs() -> Config {
         i += 1
     }
     cfg.finalizePaths()
+    if !cfg.keyExplicitlySet {
+        cfg.hotkey = loadHotkeyConfig()
+    }
     return cfg
 }
 
@@ -494,7 +611,7 @@ func writeCursor(sessionId: String, offset: UInt64) {
     try? "\(offset)\n".write(toFile: cursorFilePath(sessionId: sessionId), atomically: true, encoding: .utf8)
 }
 
-func drainNewEntries(inboxPath: String, sessionId: String) -> [String] {
+func drainNewInboxEntries(inboxPath: String, sessionId: String) -> [InboxEntry] {
     ensureInboxExists(at: inboxPath)
     let offset = readCursor(sessionId: sessionId, inboxPath: inboxPath)
     let size = currentFileSize(at: inboxPath)
@@ -515,27 +632,397 @@ func drainNewEntries(inboxPath: String, sessionId: String) -> [String] {
             return []
         }
 
-        var paths: [String] = []
+        var entries: [InboxEntry] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
             if let lineData = rawLine.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                let p = obj["path"] as? String {
-                paths.append(p)
+                let ts = obj["ts"] as? Double ?? 0
+                let duration = obj["duration"] as? Double ?? 0
+                let startTs = obj["start_ts"] as? Double
+                let endTs = obj["end_ts"] as? Double
+                let trigger = obj["trigger"] as? String
+                entries.append(InboxEntry(ts: ts, startTs: startTs, endTs: endTs, duration: duration, path: p, trigger: trigger))
             }
         }
         writeCursor(sessionId: sessionId, offset: newOffset)
-        return paths
+        return entries
     } catch {
         return []
     }
 }
 
+// MARK: - Zero-Extra-Turn Hot Context Helpers (--wait-next)
+
+struct HotScreenEvent {
+    let ts: Double
+    let app: String
+    let window: String
+    let focusedText: String
+    let trigger: String?
+    let clickX: Int?
+    let clickY: Int?
+    let clickTarget: String?
+    let selectedText: String?
+}
+
+func cleanHotSnippet(_ s: String, limit: Int = 120) -> String {
+    let collapsed = s
+        .replacingOccurrences(of: "\n", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\t", with: " ")
+        .split(separator: " ", omittingEmptySubsequences: true)
+        .joined(separator: " ")
+    if collapsed.count <= limit { return collapsed }
+    return String(collapsed.prefix(limit)) + "…"
+}
+
+func resolveSiblingScreenBinary() -> String? {
+    let fm = FileManager.default
+    let selfURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    let sibling = selfURL.deletingLastPathComponent().appendingPathComponent("agy-screen").path
+    if fm.isExecutableFile(atPath: sibling) { return sibling }
+    let localBin = fm.homeDirectoryForCurrentUser.path + "/.local/bin/agy-screen"
+    if fm.isExecutableFile(atPath: localBin) { return localBin }
+    return nil
+}
+
+func runProcessWithTimeout(
+    executablePath: String,
+    arguments: [String],
+    environment: [String: String]? = nil,
+    timeoutSeconds: Double
+) -> (exitCode: Int32, stdout: String)? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: executablePath)
+    proc.arguments = arguments
+    if let env = environment { proc.environment = env }
+    proc.standardInput = FileHandle.nullDevice
+
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+
+    do {
+        try proc.run()
+    } catch {
+        return nil
+    }
+
+    var outData = Data()
+    let ioGroup = DispatchGroup()
+    ioGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        ioGroup.leave()
+    }
+    ioGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+        ioGroup.leave()
+    }
+
+    let doneSem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        proc.waitUntilExit()
+        doneSem.signal()
+    }
+
+    if doneSem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+        if proc.isRunning { proc.terminate() }
+        return nil
+    }
+    _ = ioGroup.wait(timeout: .now() + 0.3)
+    let stdout = String(data: outData, encoding: .utf8) ?? ""
+    return (proc.terminationStatus, stdout)
+}
+
+func loadHotScreenEvents(fromTs: Double, toTs: Double) -> (lines: [String], preferredFrameTs: Double) {
+    let midTs = (fromTs + toTs) / 2.0
+    let fm = FileManager.default
+    let senseScreen = defaultSenseRootDir() + "/screen"
+    let legacyScreen = fm.homeDirectoryForCurrentUser.path + "/Desktop/agy-screen"
+    let eventCandidates = [
+        senseScreen + "/events.jsonl",
+        legacyScreen + "/events.jsonl",
+    ]
+
+    var eventsPath: String? = nil
+    for p in eventCandidates where fm.fileExists(atPath: p) {
+        eventsPath = p
+        break
+    }
+
+    let winLo = fromTs - 2.0
+    let winHi = toTs + 1.0
+
+    if let evPath = eventsPath, let text = try? String(contentsOfFile: evPath, encoding: .utf8) {
+        var inWindow: [HotScreenEvent] = []
+        var latestAnchor: HotScreenEvent? = nil
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let data = rawLine.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ts = obj["ts"] as? Double else { continue }
+            if ts > winHi { continue }
+            if ts < winLo {
+                if fromTs - ts <= 300.0 {
+                    let ev = HotScreenEvent(
+                        ts: ts,
+                        app: obj["app"] as? String ?? "",
+                        window: obj["window"] as? String ?? "",
+                        focusedText: obj["focusedText"] as? String ?? "",
+                        trigger: obj["trigger"] as? String,
+                        clickX: obj["clickX"] as? Int,
+                        clickY: obj["clickY"] as? Int,
+                        clickTarget: obj["clickTarget"] as? String,
+                        selectedText: obj["selectedText"] as? String
+                    )
+                    latestAnchor = ev
+                }
+                continue
+            }
+            let ev = HotScreenEvent(
+                ts: ts,
+                app: obj["app"] as? String ?? "",
+                window: obj["window"] as? String ?? "",
+                focusedText: obj["focusedText"] as? String ?? "",
+                trigger: obj["trigger"] as? String,
+                clickX: obj["clickX"] as? Int,
+                clickY: obj["clickY"] as? Int,
+                clickTarget: obj["clickTarget"] as? String,
+                selectedText: obj["selectedText"] as? String
+            )
+            inWindow.append(ev)
+        }
+
+        // Prefer last click event inside [fromTs..toTs] for keyframe, else midpoint
+        let lastClickInSpan = inWindow.last(where: { $0.trigger == "click" && $0.ts >= fromTs && $0.ts <= toTs })
+        let preferredFrameTs = lastClickInSpan?.ts ?? midTs
+
+        let sourceEvents = inWindow.isEmpty ? (latestAnchor.map { [$0] } ?? []) : inWindow
+        var deduped: [HotScreenEvent] = []
+        var lastSig = ""
+        for ev in sourceEvents {
+            let sig = "\(ev.app)|\(ev.window)|\(ev.clickTarget ?? "")|\(ev.selectedText ?? "")"
+            if sig != lastSig {
+                deduped.append(ev)
+                lastSig = sig
+            }
+        }
+        let capped = deduped.count > 6 ? Array(deduped.suffix(6)) : deduped
+
+        let lines: [String] = capped.map { ev in
+            var parts: [String] = []
+            let winPart = ev.window.isEmpty ? "" : " \(cleanHotSnippet(ev.window, limit: 80))"
+            parts.append("\(formatLocalTime(ev.ts)) [\(ev.app)]\(winPart)")
+            if let ct = ev.clickTarget, !ct.isEmpty {
+                if let cx = ev.clickX, let cy = ev.clickY {
+                    parts.append("click=(\(cx),\(cy)) \(cleanHotSnippet(ct, limit: 80))")
+                } else {
+                    parts.append("click=\(cleanHotSnippet(ct, limit: 80))")
+                }
+            }
+            if let sel = ev.selectedText, !sel.isEmpty {
+                parts.append("sel=\"\(cleanHotSnippet(sel, limit: 100))\"")
+            } else if ev.clickTarget == nil && !ev.focusedText.isEmpty {
+                parts.append("focus=\(cleanHotSnippet(ev.focusedText, limit: 80))")
+            }
+            return "[activity] " + parts.joined(separator: " | ")
+        }
+        return (lines, preferredFrameTs)
+    }
+
+    // Fallback: parse activity.log directly if events.jsonl is absent
+    let logCandidates = [
+        senseScreen + "/activity.log",
+        legacyScreen + "/activity.log",
+    ]
+    for lp in logCandidates where fm.fileExists(atPath: lp) {
+        guard let text = try? String(contentsOfFile: lp, encoding: .utf8) else { continue }
+        var matched: [String] = []
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let cols = rawLine.split(separator: "\t", omittingEmptySubsequences: false)
+            guard cols.count >= 4, let ts = Double(cols[1]), ts >= winLo && ts <= winHi else { continue }
+            let hms = String(cols[0])
+            let app = String(cols[2])
+            let win = cleanHotSnippet(String(cols[3]), limit: 80)
+            let extras = cols.dropFirst(4).filter { !$0.hasPrefix("chunk=") }.map { String($0) }
+            let tail = extras.isEmpty ? "" : " | " + extras.joined(separator: " | ")
+            let line = "[activity] \(hms) \(app) \(win)\(tail)"
+            if matched.last != line { matched.append(line) }
+        }
+        let capped = matched.count > 6 ? Array(matched.suffix(6)) : matched
+        return (capped, midTs)
+    }
+
+    return ([], midTs)
+}
+
+func extractHotFrame(at ts: Double) -> String? {
+    guard let screenBin = resolveSiblingScreenBinary() else { return nil }
+    guard let res = runProcessWithTimeout(
+        executablePath: screenBin,
+        arguments: ["--frame", "--at", String(format: "%.3f", ts)],
+        timeoutSeconds: 1.5
+    ), res.exitCode == 0 else {
+        return nil
+    }
+    let path = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        .split(separator: "\n")
+        .last
+        .map(String.init) ?? ""
+    guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return nil }
+    return path
+}
+
+func resolveLocalSherpaModelForHotAsr() -> (AsrBackend, String)? {
+    guard resolveSherpaBinary() != nil else { return nil }
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    let senseDir = home + "/.local/share/agy-sense/models/sense-voice-int8"
+    let paraDir = home + "/.local/share/agy-sense/models/paraformer-zh-small"
+
+    let requestedRaw = ProcessInfo.processInfo.environment["AGY_ASR_BACKEND"]
+        ?? loadAsrUserConfig()["asr_backend"]
+        ?? "auto"
+    let requested = AsrBackend(rawValue: requestedRaw.lowercased()) ?? .auto
+
+    switch requested {
+    case .apple:
+        return nil
+    case .sensevoice:
+        return fm.fileExists(atPath: senseDir + "/model.int8.onnx") ? (.sensevoice, senseDir) : nil
+    case .paraformer:
+        return fm.fileExists(atPath: paraDir + "/model.int8.onnx") ? (.paraformer, paraDir) : nil
+    case .auto:
+        if fm.fileExists(atPath: senseDir + "/model.int8.onnx") { return (.sensevoice, senseDir) }
+        if fm.fileExists(atPath: paraDir + "/model.int8.onnx") { return (.paraformer, paraDir) }
+        return nil
+    }
+}
+
+func runHotAsrPreview(entry: InboxEntry, startTs: Double, endTs: Double, config: Config) -> String? {
+    let dur = max(entry.duration, endTs - startTs)
+    guard dur >= 0.25, dur <= 45.0 else { return nil }
+    guard let bin = resolveSherpaBinary(),
+          let (backend, modelDir) = resolveLocalSherpaModelForHotAsr() else {
+        return nil
+    }
+    let modelPath = modelDir + "/model.int8.onnx"
+    let tokensPath = modelDir + "/tokens.txt"
+    guard FileManager.default.fileExists(atPath: modelPath),
+          FileManager.default.fileExists(atPath: tokensPath) else { return nil }
+
+    let samples = readRingSamples(ringDir: config.ringDir, fromTs: startTs, toTs: endTs)
+    guard !samples.isEmpty else { return nil }
+
+    // Split into <= 25s temp WAV chunks
+    let pid = getpid()
+    let maxChunkSamples = Int(25.0 * kSampleRate)
+    var wavPaths: [String] = []
+    var offset = 0
+    var part = 0
+    while offset < samples.count {
+        let hi = min(samples.count, offset + maxChunkSamples)
+        if hi - offset < Int(0.25 * kSampleRate) && !wavPaths.isEmpty { break }
+        let wavPath = "/tmp/agy-hot-asr-\(pid)-\(part).wav"
+        if (try? writeRIFFWav16kMono(samples: Array(samples[offset..<hi]), path: wavPath)) != nil {
+            wavPaths.append(wavPath)
+        }
+        offset = hi
+        part += 1
+    }
+    defer {
+        for p in wavPaths { try? FileManager.default.removeItem(atPath: p) }
+    }
+    guard !wavPaths.isEmpty else { return nil }
+
+    var args: [String] = [
+        "--tokens=\(tokensPath)",
+        "--num-threads=6",
+    ]
+    if backend == .sensevoice {
+        args.append("--sense-voice-model=\(modelPath)")
+        args.append("--sense-voice-use-itn=1")
+    } else {
+        args.append("--paraformer=\(modelPath)")
+    }
+    args.append(contentsOf: wavPaths)
+
+    var env = ProcessInfo.processInfo.environment
+    let libDir = ((bin as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent + "/lib"
+    env["DYLD_LIBRARY_PATH"] = libDir + (env["DYLD_LIBRARY_PATH"].map { ":\($0)" } ?? "")
+
+    guard let res = runProcessWithTimeout(
+        executablePath: bin,
+        arguments: args,
+        environment: env,
+        timeoutSeconds: 2.5
+    ), res.exitCode == 0 else {
+        return nil
+    }
+
+    var texts: [String] = []
+    for rawLine in res.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("{"), line.hasSuffix("}"),
+              let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let t = obj["text"] as? String else { continue }
+        let cleaned = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty { texts.append(cleaned) }
+    }
+    let joined = cleanHotSnippet(texts.joined(separator: " "), limit: 320)
+    return joined.isEmpty ? nil : joined
+}
+
+func emitWaitNextEntries(_ entries: [InboxEntry], config: Config) {
+    for entry in entries {
+        print(entry.path)
+        guard !config.pathsOnly else { continue }
+
+        let startTs = entry.startTs ?? (entry.ts - entry.duration)
+        let endTs = entry.endTs ?? entry.ts
+        let (activityLines, preferredFrameTs) = loadHotScreenEvents(fromTs: startTs, toTs: endTs)
+
+        var framePath: String? = nil
+        var asrText: String? = nil
+        let group = DispatchGroup()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            framePath = extractHotFrame(at: preferredFrameTs)
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            asrText = runHotAsrPreview(entry: entry, startTs: startTs, endTs: endTs, config: config)
+            group.leave()
+        }
+
+        _ = group.wait(timeout: .now() + 2.8)
+
+        for line in activityLines {
+            print(line)
+        }
+        if let fp = framePath {
+            print("[frame] \(fp)")
+        }
+        if let txt = asrText {
+            print("[asr] \(txt)")
+        }
+    }
+    fflush(stdout)
+}
+
 func runWaitNext(config: Config) {
     ensureInboxExists(at: config.inboxPath)
-    let immediate = drainNewEntries(inboxPath: config.inboxPath, sessionId: config.sessionId)
+    let immediate = drainNewInboxEntries(inboxPath: config.inboxPath, sessionId: config.sessionId)
     if !immediate.isEmpty {
-        for p in immediate { print(p) }
-        fflush(stdout)
+        emitWaitNextEntries(immediate, config: config)
         return
     }
 
@@ -543,11 +1030,10 @@ func runWaitNext(config: Config) {
 
     let queue = DispatchQueue(label: "agy-ptt.watcher")
     var finished = false
-    let finishWith: ([String]) -> Void = { paths in
+    let finishWith: ([InboxEntry]) -> Void = { entries in
         guard !finished else { return }
         finished = true
-        for p in paths { print(p) }
-        fflush(stdout)
+        emitWaitNextEntries(entries, config: config)
         exit(0)
     }
 
@@ -561,8 +1047,8 @@ func runWaitNext(config: Config) {
             }
             return
         }
-        let paths = drainNewEntries(inboxPath: config.inboxPath, sessionId: config.sessionId)
-        if !paths.isEmpty { finishWith(paths) }
+        let entries = drainNewInboxEntries(inboxPath: config.inboxPath, sessionId: config.sessionId)
+        if !entries.isEmpty { finishWith(entries) }
     }
 
     let fd = open(config.inboxPath, O_EVTONLY)
@@ -751,70 +1237,135 @@ func adaptiveSpeechThreshold(rmsFrames: [Double]) -> Double {
 
 func trimSpeechBounds(
     samples: [Int16],
+    systemSamples: [Int16]? = nil,
     windowStart: Double,
     windowEnd: Double,
     preRoll: Double,
     postRoll: Double
 ) -> (Double, Double)? {
-    let rms = computeFrameRMS(samples: samples)
-    guard !rms.isEmpty else { return nil }
-    let threshold = adaptiveSpeechThreshold(rmsFrames: rms)
+    let micRMS = computeFrameRMS(samples: samples)
+    guard !micRMS.isEmpty else { return nil }
 
-    // Group active frames into speech clusters (merging short pauses <= 3.0s = 30 frames)
-    struct Cluster {
-        var startFrame: Int
-        var endFrame: Int
-        var activeFrames: Int
-    }
-    var clusters: [Cluster] = []
-    var cur: Cluster? = nil
-    var silentRun = 0
+    func detectBounds(rms: [Double], maxMergeGapFrames: Int = 120) -> (Double, Double)? {
+        guard !rms.isEmpty else { return nil }
+        let threshold = adaptiveSpeechThreshold(rmsFrames: rms)
 
-    for (idx, val) in rms.enumerated() {
-        if val >= threshold {
-            if cur == nil {
-                cur = Cluster(startFrame: idx, endFrame: idx, activeFrames: 1)
-            } else {
-                cur!.endFrame = idx
-                cur!.activeFrames += 1
-            }
-            silentRun = 0
-        } else if cur != nil {
-            silentRun += 1
-            if silentRun > 30 {
-                clusters.append(cur!)
-                cur = nil
+        // Group active frames into speech clusters (merging short pauses <= 3.0s = 30 frames)
+        struct Cluster {
+            var startFrame: Int
+            var endFrame: Int
+            var activeFrames: Int
+        }
+        var clusters: [Cluster] = []
+        var cur: Cluster? = nil
+        var silentRun = 0
+
+        for (idx, val) in rms.enumerated() {
+            if val >= threshold {
+                if cur == nil {
+                    cur = Cluster(startFrame: idx, endFrame: idx, activeFrames: 1)
+                } else {
+                    cur!.endFrame = idx
+                    cur!.activeFrames += 1
+                }
                 silentRun = 0
+            } else if cur != nil {
+                silentRun += 1
+                if silentRun > 30 {
+                    clusters.append(cur!)
+                    cur = nil
+                    silentRun = 0
+                }
             }
         }
+        if let c = cur { clusters.append(c) }
+        guard !clusters.isEmpty else { return nil }
+
+        // Filter out isolated short transient clicks/notification dings (< 0.3s active)
+        // unless that's the only cluster present.
+        let substantive = clusters.filter { $0.activeFrames >= 3 }
+        let usable = substantive.isEmpty ? clusters : substantive
+
+        // Keep the trailing speech group: merge clusters separated by <= maxMergeGapFrames
+        // so natural thinking pauses mid-thought stay intact.
+        var chosenStart = usable.last!.startFrame
+        let chosenEnd = usable.last!.endFrame
+        for c in usable.dropLast().reversed() {
+            let gapFrames = chosenStart - c.endFrame
+            if gapFrames <= maxMergeGapFrames {
+                chosenStart = c.startFrame
+            } else {
+                break
+            }
+        }
+
+        let start = max(windowStart, windowStart + Double(chosenStart) * 0.1 - preRoll)
+        let rawEnd = windowStart + Double(chosenEnd + 1) * 0.1
+        // If speech ran close to the tap moment, extend right to windowEnd so quiet endings are never clipped
+        let end = (windowEnd - rawEnd <= 2.0) ? windowEnd : min(windowEnd, rawEnd + postRoll)
+        guard end - start >= 0.25 else { return nil }
+        return (start, end)
     }
-    if let c = cur { clusters.append(c) }
-    guard !clusters.isEmpty else { return nil }
 
-    // Filter out isolated short transient clicks/notification dings (< 0.3s active)
-    // unless that's the only cluster present.
-    let substantive = clusters.filter { $0.activeFrames >= 3 }
-    let usable = substantive.isEmpty ? clusters : substantive
+    // Dual-track speaker-bleed suppression using time-aligned system-ring audio
+    // (preserves full Bluetooth/speaker playback quality without Apple Voice Processing IO)
+    if let sysSamples = systemSamples, !sysSamples.isEmpty {
+        let rawSysRMS = computeFrameRMS(samples: sysSamples)
+        let n = micRMS.count
+        var sysRMS = [Double](repeating: 0.0, count: n)
+        let copyN = min(n, rawSysRMS.count)
+        for i in 0..<copyN { sysRMS[i] = rawSysRMS[i] }
 
-    // Keep the trailing speech group: merge clusters separated by <= 12.0s of silence
-    // so natural thinking pauses mid-thought stay intact.
-    var chosenStart = usable.last!.startFrame
-    let chosenEnd = usable.last!.endFrame
-    for c in usable.dropLast().reversed() {
-        let gapFrames = chosenStart - c.endFrame
-        if gapFrames <= 120 {
-            chosenStart = c.startFrame
-        } else {
-            break
+        // Causal system-audio envelope: speaker sound reaches mic ~0..100ms after digital playback
+        var causalSys = [Double](repeating: 0.0, count: n)
+        var ratios: [Double] = []
+        ratios.reserveCapacity(n)
+        for i in 0..<n {
+            let prev = i > 0 ? sysRMS[i - 1] * 0.85 : 0.0
+            let env = max(sysRMS[i], prev)
+            causalSys[i] = env
+            if env > 0.015 && micRMS[i] > 0.002 {
+                ratios.append(micRMS[i] / env)
+            }
+        }
+
+        if ratios.count >= 5 {
+            ratios.sort()
+            let p50 = ratios[ratios.count / 2]
+            let p85 = ratios[Int(Double(ratios.count - 1) * 0.85)]
+            let bleedGain = min(max(max(p50 * 1.45, p85 * 1.15), 0.05), 2.0)
+
+            var effRMS = [Double](repeating: 0.0, count: n)
+            for i in 0..<n {
+                effRMS[i] = max(0.0, micRMS[i] - bleedGain * causalSys[i])
+            }
+
+            if let suppressedBounds = detectBounds(rms: effRMS, maxMergeGapFrames: 50) {
+                return suppressedBounds
+            }
+
+            // Graceful fallback if user spoke very softly over loud playback:
+            // fall back to the last 10s of raw mic / raw VAD so an intentional tap is never dropped.
+            if let rawBounds = detectBounds(rms: micRMS) {
+                let fbStart = max(rawBounds.0, windowEnd - 10.0)
+                if rawBounds.1 - fbStart >= 0.25 {
+                    return (fbStart, rawBounds.1)
+                }
+                return rawBounds
+            }
+            let tailFrames = min(n, 100)
+            let tailPeak = micRMS.suffix(tailFrames).max() ?? 0.0
+            if tailPeak >= 0.0032 {
+                let fbStart = max(windowStart, windowEnd - 10.0)
+                if windowEnd - fbStart >= 0.25 {
+                    return (fbStart, windowEnd)
+                }
+            }
+            return nil
         }
     }
 
-    let start = max(windowStart, windowStart + Double(chosenStart) * 0.1 - preRoll)
-    let rawEnd = windowStart + Double(chosenEnd + 1) * 0.1
-    // If speech ran close to the tap moment, extend right to windowEnd so quiet endings are never clipped
-    let end = (windowEnd - rawEnd <= 2.0) ? windowEnd : min(windowEnd, rawEnd + postRoll)
-    guard end - start >= 0.25 else { return nil }
-    return (start, end)
+    return detectBounds(rms: micRMS)
 }
 
 func asciiWaveform(rmsFrames: [Double], width: Int = 28) -> String {
@@ -846,15 +1397,56 @@ func formatLocalTime(_ ts: Double) -> String {
     return df.string(from: Date(timeIntervalSince1970: ts))
 }
 
+func ringSourceBounds(config: Config) -> (oldest: Double, newest: Double)? {
+    switch config.audioSource {
+    case .mic:
+        let chunks = listRingChunks(ringDir: config.ringDir)
+        guard let first = chunks.first, let last = chunks.last else { return nil }
+        return (first.startTs, last.endTs)
+    case .system:
+        let chunks = listRingChunks(ringDir: config.systemRingDir)
+        guard let first = chunks.first, let last = chunks.last else { return nil }
+        return (first.startTs, last.endTs)
+    case .mix:
+        let mic = listRingChunks(ringDir: config.ringDir)
+        let sys = listRingChunks(ringDir: config.systemRingDir)
+        let allStarts = [mic.first?.startTs, sys.first?.startTs].compactMap { $0 }
+        let allEnds = [mic.last?.endTs, sys.last?.endTs].compactMap { $0 }
+        guard let oldest = allStarts.min(), let newest = allEnds.max(), newest > oldest else { return nil }
+        return (oldest, newest)
+    }
+}
+
+func readSourceSamples(config: Config, fromTs: Double, toTs: Double) -> [Int16] {
+    switch config.audioSource {
+    case .mic:
+        return readRingSamples(ringDir: config.ringDir, fromTs: fromTs, toTs: toTs)
+    case .system:
+        return readRingSamples(ringDir: config.systemRingDir, fromTs: fromTs, toTs: toTs)
+    case .mix:
+        let mic = readRingSamples(ringDir: config.ringDir, fromTs: fromTs, toTs: toTs)
+        let sys = readRingSamples(ringDir: config.systemRingDir, fromTs: fromTs, toTs: toTs)
+        let count = max(mic.count, sys.count)
+        guard count > 0 else { return [] }
+        var mixed = [Int16](repeating: 0, count: count)
+        for i in 0..<count {
+            let a = i < mic.count ? Int32(mic[i]) : 0
+            let b = i < sys.count ? Int32(sys[i]) : 0
+            mixed[i] = Int16(clamping: a + b)
+        }
+        return mixed
+    }
+}
+
 func runTimeline(config: Config) {
-    let chunks = listRingChunks(ringDir: config.ringDir)
-    guard let newest = chunks.last, let oldest = chunks.first else {
-        print("Ring buffer is empty (no chunks in \(config.ringDir)). Start ./agy-ptt --ring first.")
+    guard let (oldestStart, newestEnd) = ringSourceBounds(config: config) else {
+        let dirDesc = config.audioSource == .system ? config.systemRingDir : config.ringDir
+        print("Ring buffer [\(config.audioSource.rawValue)] is empty (no chunks in \(dirDesc)).")
         return
     }
-    let windowEnd = newest.endTs
-    let windowStart = max(oldest.startTs, windowEnd - config.lastSeconds)
-    let samples = readRingSamples(ringDir: config.ringDir, fromTs: windowStart, toTs: windowEnd)
+    let windowEnd = newestEnd
+    let windowStart = max(oldestStart, windowEnd - config.lastSeconds)
+    let samples = readSourceSamples(config: config, fromTs: windowStart, toTs: windowEnd)
     let rms = computeFrameRMS(samples: samples)
     let threshold = adaptiveSpeechThreshold(rmsFrames: rms)
 
@@ -884,10 +1476,12 @@ func runTimeline(config: Config) {
     if let c = current { spans.append(c) }
 
     let inbox = loadAllInboxEntries(inboxPath: config.inboxPath)
-    let bufferDuration = windowEnd - oldest.startTs
+    let bufferDuration = windowEnd - oldestStart
+    let srcTag = config.audioSource == .mic ? "" : " [\(config.audioSource.rawValue)]"
 
     print(String(
-        format: "Ring timeline: %@ -> %@ (showing last %.0fs; total buffered: %.0fs, threshold: %.1f dBFS)",
+        format: "Ring timeline%@: %@ -> %@ (showing last %.0fs; total buffered: %.0fs, threshold: %.1f dBFS)",
+        srcTag,
         formatLocalTime(windowStart),
         formatLocalTime(windowEnd),
         windowEnd - windowStart,
@@ -1162,14 +1756,14 @@ func writeRIFFWav16kMono(samples: [Int16], path: String) throws {
 
 func runThumbnail(config: Config) {
     let t0 = Date()
-    let chunks = listRingChunks(ringDir: config.ringDir)
-    guard let newest = chunks.last, let oldest = chunks.first else {
-        print("Ring buffer is empty (no chunks in \(config.ringDir)).")
+    guard let (oldestStart, newestEnd) = ringSourceBounds(config: config) else {
+        let dirDesc = config.audioSource == .system ? config.systemRingDir : config.ringDir
+        print("Ring buffer [\(config.audioSource.rawValue)] is empty (no chunks in \(dirDesc)).")
         return
     }
-    let windowEnd = newest.endTs
-    let windowStart = max(oldest.startTs, windowEnd - config.lastSeconds)
-    let samples = readRingSamples(ringDir: config.ringDir, fromTs: windowStart, toTs: windowEnd)
+    let windowEnd = newestEnd
+    let windowStart = max(oldestStart, windowEnd - config.lastSeconds)
+    let samples = readSourceSamples(config: config, fromTs: windowStart, toTs: windowEnd)
     let rms = computeFrameRMS(samples: samples)
     let threshold = adaptiveSpeechThreshold(rmsFrames: rms)
 
@@ -1262,9 +1856,10 @@ func runThumbnail(config: Config) {
 
     let inbox = loadAllInboxEntries(inboxPath: config.inboxPath)
     let elapsed = Date().timeIntervalSince(t0)
+    let srcTag = config.audioSource == .mic ? "" : " [\(config.audioSource.rawValue)]"
     print(String(
-        format: "Audio thumbnails: %@ -> %@ (backend: %@, %d episodes, %.2fs total)",
-        formatLocalTime(windowStart), formatLocalTime(windowEnd), backend.rawValue, usable.count, elapsed
+        format: "Audio thumbnails%@: %@ -> %@ (backend: %@, %d episodes, %.2fs total)",
+        srcTag, formatLocalTime(windowStart), formatLocalTime(windowEnd), backend.rawValue, usable.count, elapsed
     ))
 
     for (idx, (sTs, eTs)) in epTimes.enumerated() {
@@ -1290,24 +1885,24 @@ func runThumbnail(config: Config) {
 }
 
 func runSlice(config: Config) {
-    let chunks = listRingChunks(ringDir: config.ringDir)
-    guard let newest = chunks.last, let oldest = chunks.first else {
-        fputs("❌ Ring buffer is empty.\n", stderr)
+    guard let (oldestStart, newestEnd) = ringSourceBounds(config: config) else {
+        fputs("❌ Ring buffer [\(config.audioSource.rawValue)] is empty.\n", stderr)
         exit(1)
     }
-    let toTs = min(config.toTs ?? newest.endTs, newest.endTs)
-    let fromTs = max(config.fromTs ?? (toTs - config.lastSeconds), oldest.startTs)
+    let toTs = min(config.toTs ?? newestEnd, newestEnd)
+    let fromTs = max(config.fromTs ?? (toTs - config.lastSeconds), oldestStart)
     guard toTs > fromTs else {
         fputs("❌ Invalid slice range: from=\(fromTs) to=\(toTs)\n", stderr)
         exit(1)
     }
 
-    let samples = readRingSamples(ringDir: config.ringDir, fromTs: fromTs, toTs: toTs)
+    let samples = readSourceSamples(config: config, fromTs: fromTs, toTs: toTs)
     let ext = config.useWav ? "wav" : "m4a"
     let df = DateFormatter()
     df.locale = Locale(identifier: "en_US_POSIX")
     df.dateFormat = "yyyyMMdd-HHmmss-SSS"
-    let filename = "slice-\(df.string(from: Date(timeIntervalSince1970: fromTs))).\(ext)"
+    let srcPrefix = config.audioSource == .mic ? "slice" : "slice-\(config.audioSource.rawValue)"
+    let filename = "\(srcPrefix)-\(df.string(from: Date(timeIntervalSince1970: fromTs))).\(ext)"
     let outURL = URL(fileURLWithPath: config.outputDir).appendingPathComponent(filename)
 
     do {
@@ -1339,12 +1934,15 @@ func runExpand(config: Config) {
 
 final class RingRecorderDaemon {
     let config: Config
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let writeQueue = DispatchQueue(label: "agy-ptt.ring-writer")
     private var currentHandle: FileHandle?
     private var currentChunkSamples: Int = 0
     private var lastCommitTs: Double = Date().timeIntervalSince1970
     private var pressTs: Double? = nil
+    private var pendingRestartWork: DispatchWorkItem?
+    private var isAsleep: Bool = false
+    private var observers: [NSObjectProtocol] = []
 
     private let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -1357,10 +1955,98 @@ final class RingRecorderDaemon {
         self.config = config
         try? FileManager.default.createDirectory(atPath: config.outputDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(atPath: config.ringDir, withIntermediateDirectories: true)
+        excludeFromBackup(path: config.ringDir)
         ensureInboxExists(at: config.inboxPath)
+        installResilienceObservers()
     }
 
-    func startEngine() throws {
+    private func installResilienceObservers() {
+        let cfgObs = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            if let obj = note.object as AnyObject?, obj !== self.engine { return }
+            if self.isAsleep { return }
+            self.scheduleEngineRestart(reason: "audio device/config change", delay: 0.6)
+        }
+        observers.append(cfgObs)
+
+        let sleepObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.isAsleep = true
+            self.pendingRestartWork?.cancel()
+            self.pendingRestartWork = nil
+            self.tearDownEngine()
+            print("💤 [sleep] Audio ring paused for system sleep")
+            fflush(stdout)
+        }
+        observers.append(sleepObs)
+
+        let wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.isAsleep = false
+            if let tap = globalEventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            self.scheduleEngineRestart(reason: "system wake", delay: 0.6)
+        }
+        observers.append(wakeObs)
+    }
+
+    private func tearDownEngine() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine.reset()
+    }
+
+    func scheduleEngineRestart(reason: String, delay: TimeInterval = 0.6) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingRestartWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.restartEngine(reason: reason, attempt: 1)
+            }
+            self.pendingRestartWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func restartEngine(reason: String, attempt: Int) {
+        guard !isAsleep else { return }
+        tearDownEngine()
+        engine = AVAudioEngine()
+        do {
+            try startEngine(resetLastCommit: false)
+            if let tap = globalEventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            print("🔄 Audio engine recovered (\(reason), attempt \(attempt))")
+            fflush(stdout)
+        } catch {
+            let maxAttempts = 10
+            fputs("⚠️  Audio engine restart failed (\(reason), attempt \(attempt)/\(maxAttempts)): \(error.localizedDescription)\n", stderr)
+            if attempt < maxAttempts {
+                let backoff = min(10.0, 0.8 * pow(1.7, Double(attempt - 1)))
+                let work = DispatchWorkItem { [weak self] in
+                    self?.restartEngine(reason: reason, attempt: attempt + 1)
+                }
+                pendingRestartWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + backoff, execute: work)
+            }
+        }
+    }
+
+    func startEngine(resetLastCommit: Bool = true) throws {
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 else {
@@ -1407,7 +2093,9 @@ final class RingRecorderDaemon {
 
         engine.prepare()
         try engine.start()
-        lastCommitTs = Date().timeIntervalSince1970
+        if resetLastCommit {
+            lastCommitTs = Date().timeIntervalSince1970
+        }
     }
 
     private func openNewChunk(startTs: Double) {
@@ -1474,8 +2162,10 @@ final class RingRecorderDaemon {
                 let windowEnd = releaseTs + 0.15
                 let windowStart = max(self.lastCommitTs, windowEnd - self.config.maxCommitLookback)
                 let rawSamples = readRingSamples(ringDir: self.config.ringDir, fromTs: windowStart, toTs: windowEnd)
+                let systemSamples = readRingSamples(ringDir: self.config.systemRingDir, fromTs: windowStart, toTs: windowEnd)
                 guard let (s, e) = trimSpeechBounds(
                     samples: rawSamples,
+                    systemSamples: systemSamples,
                     windowStart: windowStart,
                     windowEnd: windowEnd,
                     preRoll: self.config.preRoll,
@@ -1625,11 +2315,6 @@ func frontmostAppIsBrowserOrInbox() -> Bool {
     let check = {
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
         let bid = app.bundleIdentifier ?? ""
-        let name = (app.localizedName ?? "").lowercased()
-        if name.contains("plannotator") || bid.lowercased().contains("plannotator") {
-            result = true
-            return
-        }
         for prefix in kBrowserBundlePrefixes {
             if bid.hasPrefix(prefix) {
                 result = true
@@ -1652,7 +2337,7 @@ func hasActiveSessionOwner() -> Bool {
 
 func shouldSmartPasteNow() -> Bool {
     // When an active Antigravity session owns voice focus, ALWAYS route to inbox.jsonl
-    // so browsing Chrome / Plannotator Inbox never hijacks voice input.
+    // so browsing Chrome or other apps never hijacks voice input.
     if hasActiveSessionOwner() { return false }
     return true
 }
@@ -1855,8 +2540,9 @@ func runTUIMode(recorder: Recorder) {
 
 var globalRecorder: Recorder?
 var globalRingDaemon: RingRecorderDaemon?
-var globalKey: TriggerKey = .rightCommand
+var globalHotkey: CustomHotkey = .defaultRightCommand
 var globalEventTap: CFMachPort?
+var globalSigUsr1Source: DispatchSourceSignal?
 let audioQueue = DispatchQueue(label: "agy-ptt.audio")
 var keyIsDown = false
 var keyComboCancelled = false
@@ -1874,48 +2560,98 @@ func eventTapCallback(
         return Unmanaged.passUnretained(event)
     }
 
-    // If any regular key is pressed while holding the trigger modifier (e.g., Right Cmd + C/V),
-    // treat it as a shortcut and cancel voice triggering cleanly.
-    if type == .keyDown {
-        if keyIsDown {
+    let hk = globalHotkey
+
+    if hk.isModifierOnly {
+        // If any regular key is pressed while holding the trigger modifier (e.g., Right Cmd + C/V),
+        // treat it as a shortcut and cancel voice triggering cleanly.
+        if type == .keyDown {
+            if keyIsDown {
+                keyComboCancelled = true
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard type == .flagsChanged else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        if keyCode == hk.keyCode {
+            guard let flagMask = modifierFlagMask(for: hk.keyCode) else {
+                return Unmanaged.passUnretained(event)
+            }
+            let pressed = event.flags.contains(flagMask)
+            if pressed && !keyIsDown {
+                let otherMods = event.flags.intersection(kNormalizedModifierMask).subtracting(flagMask)
+                if !otherMods.isEmpty {
+                    return Unmanaged.passUnretained(event)
+                }
+                keyIsDown = true
+                keyComboCancelled = false
+                if let ring = globalRingDaemon {
+                    ring.handleKeyDown()
+                } else if let rec = globalRecorder {
+                    audioQueue.async { rec.start() }
+                }
+            } else if !pressed && keyIsDown {
+                keyIsDown = false
+                let cancelled = keyComboCancelled
+                keyComboCancelled = false
+                if cancelled {
+                    if let ring = globalRingDaemon {
+                        ring.cancelKeyDown()
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+                if let ring = globalRingDaemon {
+                    ring.handleKeyUp()
+                } else if let rec = globalRecorder {
+                    audioQueue.async { rec.stop() }
+                }
+            }
+        } else if keyIsDown {
+            // Another modifier was pressed while holding our lone modifier trigger -> shortcut combo
             keyComboCancelled = true
         }
         return Unmanaged.passUnretained(event)
-    }
+    } else {
+        // Non-modifier key or modifier+key combo (e.g. ⌥ Space, ⌃⇧V, F6): swallow matched events cleanly
+        if type == .keyDown {
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            let normFlags = event.flags.intersection(kNormalizedModifierMask).rawValue
+            if keyCode == hk.keyCode && normFlags == hk.modifiers {
+                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                if !isRepeat && !keyIsDown {
+                    keyIsDown = true
+                    keyComboCancelled = false
+                    if let ring = globalRingDaemon {
+                        ring.handleKeyDown()
+                    } else if let rec = globalRecorder {
+                        audioQueue.async { rec.start() }
+                    }
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
 
-    guard type == .flagsChanged else {
+        if type == .keyUp {
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            if keyCode == hk.keyCode && keyIsDown {
+                keyIsDown = false
+                if let ring = globalRingDaemon {
+                    ring.handleKeyUp()
+                } else if let rec = globalRecorder {
+                    audioQueue.async { rec.stop() }
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         return Unmanaged.passUnretained(event)
     }
-
-    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-    if keyCode == globalKey.keyCode {
-        let pressed = event.flags.contains(globalKey.flagMask)
-        if pressed && !keyIsDown {
-            keyIsDown = true
-            keyComboCancelled = false
-            if let ring = globalRingDaemon {
-                ring.handleKeyDown()
-            } else if let rec = globalRecorder {
-                audioQueue.async { rec.start() }
-            }
-        } else if !pressed && keyIsDown {
-            keyIsDown = false
-            let cancelled = keyComboCancelled
-            keyComboCancelled = false
-            if cancelled {
-                if let ring = globalRingDaemon {
-                    ring.cancelKeyDown()
-                }
-                return Unmanaged.passUnretained(event)
-            }
-            if let ring = globalRingDaemon {
-                ring.handleKeyUp()
-            } else if let rec = globalRecorder {
-                audioQueue.async { rec.stop() }
-            }
-        }
-    }
-    return Unmanaged.passUnretained(event)
 }
 
 func ensureMicPermission() {
@@ -1942,11 +2678,19 @@ func ensureMicPermission() {
     }
 }
 
-func installEventTap(for key: TriggerKey) -> CFMachPort? {
-    globalKey = key
+func installEventTap(for hotkey: CustomHotkey) -> CFMachPort? {
+    globalHotkey = hotkey
     let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
         | CGEventMask(1 << CGEventType.keyDown.rawValue)
+        | CGEventMask(1 << CGEventType.keyUp.rawValue)
     let tap = CGEvent.tapCreate(
+        tap: .cgSessionEventTap,
+        place: .headInsertEventTap,
+        options: .defaultTap,
+        eventsOfInterest: mask,
+        callback: eventTapCallback,
+        userInfo: nil
+    ) ?? CGEvent.tapCreate(
         tap: .cgSessionEventTap,
         place: .headInsertEventTap,
         options: .listenOnly,
@@ -1961,6 +2705,22 @@ func installEventTap(for key: TriggerKey) -> CFMachPort? {
         CGEvent.tapEnable(tap: tap, enable: true)
     }
     return tap
+}
+
+func installHotkeyReloadSignal() {
+    signal(SIGUSR1, SIG_IGN)
+    let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+    src.setEventHandler {
+        let next = loadHotkeyConfig()
+        globalHotkey = next
+        keyIsDown = false
+        keyComboCancelled = false
+        globalRingDaemon?.cancelKeyDown()
+        print("⌨️  [SIGUSR1] Reloaded voice hotkey: \(next.label) (keyCode=\(next.keyCode), mods=\(next.modifiers), modOnly=\(next.isModifierOnly))")
+        fflush(stdout)
+    }
+    src.resume()
+    globalSigUsr1Source = src
 }
 
 func runRingMode(config: Config) {
@@ -1979,18 +2739,21 @@ func runRingMode(config: Config) {
     }
     globalRingDaemon = daemon
 
-    guard installEventTap(for: config.key) != nil else {
+    guard installEventTap(for: config.hotkey) != nil else {
         fputs("❌ Cannot create CGEventTap (grant Input Monitoring / Accessibility permission).\n", stderr)
         exit(2)
     }
+    if !config.keyExplicitlySet {
+        installHotkeyReloadSignal()
+    }
 
     print("🎧 agy-ptt (continuous ring buffer + tap-to-commit)")
-    print("   Tap \(config.key.label) (<0.4s):   Voice Enter — commit speech since last tap (auto-trimmed + 0.45s pre-roll)")
-    print("   Hold \(config.key.label) (≥0.4s):  Exact hold span (+ 0.45s pre-roll / 0.25s post-roll)")
+    print("   Tap \(config.hotkey.label) (<0.4s):   Voice Enter — commit speech since last tap (auto-trimmed + 0.55s pre-roll)")
+    print("   Hold \(config.hotkey.label) (≥0.4s):  Exact hold span (+ 0.55s pre-roll / 0.55s post-roll)")
     if config.ringForcePaste {
         print("   Delivery:   Always paste \"\(config.prefix)<path>\" into focused box (restores clipboard)")
     } else if config.smartPaste {
-        print("   Delivery:   Smart — inbox.jsonl in terminal session; auto-paste \"\(config.prefix)<path>\" in browser / Plannotator Inbox")
+        print("   Delivery:   Smart — inbox.jsonl in terminal session; auto-paste \"\(config.prefix)<path>\" when no session owns focus")
     } else {
         print("   Delivery:   Inbox queue only (\(config.inboxPath))")
     }
@@ -2004,7 +2767,7 @@ func runGlobalPTT(recorder: Recorder) {
     ensureMicPermission()
     globalRecorder = recorder
 
-    guard installEventTap(for: recorder.config.key) != nil else {
+    guard installEventTap(for: recorder.config.hotkey) != nil else {
         if recorder.config.mode == .once || recorder.config.mode == .daemon {
             fputs("❌ Cannot create CGEventTap (grant Input Monitoring / Accessibility permission).\n", stderr)
             exit(2)
@@ -2015,7 +2778,7 @@ func runGlobalPTT(recorder: Recorder) {
     }
 
     if recorder.config.mode == .once {
-        fputs("Listening once (hold \(recorder.config.key.label) to talk)...\n", stderr)
+        fputs("Listening once (hold \(recorder.config.hotkey.label) to talk)...\n", stderr)
         if recorder.config.timeoutSeconds > 0 {
             let deadline = DispatchTime.now() + recorder.config.timeoutSeconds
             DispatchQueue.global().asyncAfter(deadline: deadline) {
@@ -2037,7 +2800,7 @@ func runGlobalPTT(recorder: Recorder) {
         writeDaemonPid()
         ensureInboxExists(at: recorder.config.inboxPath)
         print("🎧 agy-ptt (on-demand inbox daemon)")
-        print("   Trigger:    Hold \(recorder.config.key.label) to talk, release to queue")
+        print("   Trigger:    Hold \(recorder.config.hotkey.label) to talk, release to queue")
         print("   Clips:      \(recorder.config.outputDir)")
         print("   Inbox:      \(recorder.config.inboxPath)")
         print("   Ctrl+C to quit.\n")
@@ -2048,7 +2811,7 @@ func runGlobalPTT(recorder: Recorder) {
 
     let axOK = AXIsProcessTrusted()
     print("🎧 agy-ptt (paste push-to-talk)")
-    print("   Trigger:    Hold \(recorder.config.key.label) to talk, release to stop")
+    print("   Trigger:    Hold \(recorder.config.hotkey.label) to talk, release to stop")
     print("   Clips:      \(recorder.config.outputDir)")
     print("   Action:     \(axOK && recorder.config.autoPaste ? "Auto-paste" : "Copy to clipboard")")
     print("   Ctrl+C to quit.\n")
@@ -2094,11 +2857,17 @@ case .status:
     let chunks = listRingChunks(ringDir: config.ringDir)
     let ringSec = chunks.reduce(0.0) { $0 + Double($1.sampleCount) / kSampleRate }
     let ringMB = Double(chunks.reduce(0) { $0 + $1.sampleCount * 2 }) / (1024.0 * 1024.0)
+    let sysChunks = listRingChunks(ringDir: config.systemRingDir)
+    let sysSec = sysChunks.reduce(0.0) { $0 + Double($1.sampleCount) / kSampleRate }
+    let sysMB = Double(sysChunks.reduce(0) { $0 + $1.sampleCount * 2 }) / (1024.0 * 1024.0)
     let inboxCount = loadAllInboxEntries(inboxPath: config.inboxPath).count
     print("Daemon:       \(pidText)")
+    print("Hotkey:       \(config.hotkey.label)")
     print("Active owner: \(owner)")
-    print(String(format: "Ring buffer:  %.0fs (%.1f MB, %d chunks)", ringSec, ringMB, chunks.count))
+    print(String(format: "Mic ring:     %.0fs (%.1f MB, %d chunks)", ringSec, ringMB, chunks.count))
+    print(String(format: "System ring:  %.0fs (%.1f MB, %d chunks)", sysSec, sysMB, sysChunks.count))
     print("Inbox clips:  \(inboxCount)")
+    print("Data dir:     \(config.baseDir)")
 case .timeline:
     runTimeline(config: config)
 case .thumbnail:

@@ -28,11 +28,14 @@ Once installed, ask Antigravity to turn on voice mode, check what was on your sc
 
 `AgySense.app` lives in the macOS menu bar with no Dock icon and no windows. It owns one set of macOS permissions and supervises two lightweight buffers:
 
-- Audio ring (`agy-ptt`, ~10 MB RAM): keeps the last 10 minutes of 16 kHz mono audio (~19 MB on disk). Tap `Right ⌘` as a voice enter key to send what you just said, or hold `Right ⌘` for push-to-talk. If the start or end gets clipped, Antigravity can expand the slice directly from the ring buffer.
-- Screen and Accessibility ring (`agy-screen`, ~12 MB RAM): records 1 fps change-gated frames plus click/selection keyframes as 60-second hardware HEVC `.mp4` chunks (capped at 3 hours or 500 MB), alongside a plain-text `activity.log` of active apps and window titles.
+- Audio ring (`agy-ptt`, ~10 MB RAM): keeps the last 10 minutes of 16 kHz mono microphone audio (~19 MB on disk). Tap `Right ⌘` (or any custom hotkey set from the menu bar) as a voice enter key to send what you just said, or hold it for push-to-talk. If the start or end gets clipped, Antigravity can expand the slice directly from the ring buffer.
+- System audio ring (via ScreenCaptureKit, no virtual audio driver needed): keeps a rolling 10-minute buffer of system playback alongside the mic ring so Antigravity can also hear meetings, videos, or both tracks together. Toggleable independently from the menu bar.
+- Screen and Accessibility ring (`agy-screen`, ~12 MB RAM): records 1 fps change-gated frames plus click and selection keyframes from your active display as 60-second hardware HEVC `.mp4` chunks (capped at 3 hours or 500 MB), alongside a plain-text `activity.log` of active apps, window titles, clicked elements, and selected text.
 
 ## Privacy
 
-Press `F5` anytime to pause or resume both microphone and screen capture. A click-through cyan border glow appears while paused (you can flip this in the menu bar to glow while recording instead).
+A subtle click-through cyan border glow appears while recording is active so you always know when capture is on. Press `F5` anytime to pause or resume both microphone and screen capture, hiding the border glow completely while paused. If you prefer the reverse, flip `Edge Glow When Paused (Invert)` in the menu bar.
 
-Ring buffers stay on your Mac and roll over automatically. Nothing is sent anywhere unless you ask Antigravity to read a clip or frame in a conversation.
+Password managers (1Password, Apple Passwords, Keychain Access, Bitwarden, KeePassXC, Dashlane, LastPass), macOS security prompts, password fields, and private or incognito browser windows are skipped automatically. Capture also suspends automatically when your Mac sleeps or locks.
+
+Ring buffers stay under `~/Library/Application Support/AgySense` (excluded from Time Machine and iCloud backups) and roll over automatically. Nothing is sent anywhere unless you ask Antigravity to read a clip or frame in a conversation.

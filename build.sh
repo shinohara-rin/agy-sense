@@ -18,7 +18,8 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/app/AgySenseApp.swift" \
   -framework AppKit \
   -framework AVFoundation \
   -framework ApplicationServices \
-  -framework CoreGraphics
+  -framework CoreGraphics \
+  -framework ServiceManagement
 
 echo "Building agy-ptt..."
 swiftc -O -target arm64-apple-macos14.0 "${ROOT}/audio/main.swift" \
@@ -35,6 +36,7 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/screen/main.swift" \
   -framework AppKit \
   -framework ApplicationServices \
   -framework AVFoundation \
+  -framework CoreAudio \
   -framework CoreGraphics \
   -framework CoreMedia \
   -framework CoreVideo \
