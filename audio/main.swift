@@ -67,7 +67,11 @@ struct CustomHotkey: Equatable {
 }
 
 func agyConfigFilePath() -> String {
-    FileManager.default.homeDirectoryForCurrentUser.path + "/.config/agy-sense/config.json"
+    if let env = ProcessInfo.processInfo.environment["AGY_SENSE_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !env.isEmpty {
+        return (env as NSString).expandingTildeInPath
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.path + "/.config/agy-sense/config.json"
 }
 
 func loadHotkeyConfig() -> CustomHotkey {
@@ -133,7 +137,9 @@ enum TriggerKey: String {
 enum Mode {
     case ring
     case daemon
+    case asrDaemon
     case status
+    case context
     case timeline
     case thumbnail
     case slice
@@ -176,6 +182,9 @@ struct Config {
     var ringDir: String = ""
     var systemRingDir: String = ""
     var inboxPath: String = ""
+    var transcriptsPath: String = ""
+    var noSpawnAsr: Bool = false
+    var unmarkedWindowOverride: TimeInterval? = nil
     var sessionId: String = "default"
     var prefix: String = "🎙️ "
     var autoPaste: Bool = true
@@ -211,6 +220,7 @@ struct Config {
         if ringDir.isEmpty { ringDir = baseDir + "/ring" }
         if systemRingDir.isEmpty { systemRingDir = baseDir + "/system-ring" }
         if inboxPath.isEmpty { inboxPath = baseDir + "/inbox.jsonl" }
+        if transcriptsPath.isEmpty { transcriptsPath = baseDir + "/transcripts.jsonl" }
     }
 }
 
@@ -218,6 +228,8 @@ func activeMarkerPath(sessionId: String) -> String { "/tmp/agy-ptt-active.\(sess
 func cursorFilePath(sessionId: String) -> String { "/tmp/agy-ptt-cursor.\(sessionId)" }
 let kOwnerFilePath = "/tmp/agy-ptt-owner"
 let kDaemonPidPath = "/tmp/agy-ptt-daemon.pid"
+let kAsrDaemonPidPath = "/tmp/agy-ptt-asr.pid"
+func asrSocketPath() -> String { "/tmp/agy-ptt-asr-\(getuid()).sock" }
 
 func readCurrentOwner() -> String? {
     guard let s = try? String(contentsOfFile: kOwnerFilePath, encoding: .utf8) else { return nil }
@@ -253,6 +265,19 @@ func writeDaemonPid() {
     try? "\(getpid())\n".write(toFile: kDaemonPidPath, atomically: true, encoding: .utf8)
 }
 
+func readAsrDaemonPid() -> Int32? {
+    guard let s = try? String(contentsOfFile: kAsrDaemonPidPath, encoding: .utf8),
+          let pid = Int32(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+          isProcessAlive(pid) else {
+        return nil
+    }
+    return pid
+}
+
+func writeAsrDaemonPid() {
+    try? "\(getpid())\n".write(toFile: kAsrDaemonPidPath, atomically: true, encoding: .utf8)
+}
+
 func pruneOldClips(outputDir: String, maxCount: Int = 200) {
     let fm = FileManager.default
     guard let items = try? fm.contentsOfDirectory(atPath: outputDir) else { return }
@@ -280,11 +305,13 @@ func printHelp() {
                                                   • Tap 右 ⌘ (<0.4s): "voice Enter" — commits speech since last tap
                                                   • Hold 右 ⌘ (≥0.4s): commits exact hold span (+0.55s pre/post-roll)
       ./agy-ptt --daemon [options]                On-demand PTT inbox daemon (only opens mic while holding key)
-      ./agy-ptt --status                          Show daemon status, active session owner, and ring buffer stats
-      ./agy-ptt --stop-daemon                     Stop the running --ring / --daemon recorder process
-      ./agy-ptt --timeline [--last 60]            Print compact ASCII speech timeline of recent ring buffer
+      ./agy-ptt --asr-daemon [options]            Warm resident background ASR daemon (VAD-gated ring transcription)
+      ./agy-ptt --status                          Show daemon status, active session owner, warm ASR, and ring buffer stats
+      ./agy-ptt --context                         Show live frontmost app, active floating overlays, and matched context_rules
+      ./agy-ptt --stop-daemon                     Stop the running --ring / --daemon / --asr-daemon processes
+      ./agy-ptt --timeline [--last 60]            Print compact ASCII speech timeline of recent ring buffer (+ [asr])
       ./agy-ptt --thumbnail [--last 180] [--asr auto|sensevoice|paraformer|apple]
-                                                  Lazy on-demand rough ASR thumbnails of recent ring speech (0 MB idle RAM)
+                                                  Rough ASR thumbnails of recent ring speech (uses warm ASR if running)
       ./agy-ptt --slice --from <ts> --to <ts>     Extract an exact timestamp window from ring buffer to clips/
       ./agy-ptt --slice --last <sec>              Extract the last N seconds from ring buffer to clips/
       ./agy-ptt --expand <clip> [--before 3] [--after 2]
@@ -306,6 +333,9 @@ func printHelp() {
       --dir <path>          Clips directory (default: <AGY_SENSE_DIR>/audio/clips)
       --ring-dir <path>     Ring buffer directory (default: <AGY_SENSE_DIR>/audio/ring)
       --inbox <path>        Inbox JSONL path (default: <AGY_SENSE_DIR>/audio/inbox.jsonl)
+      --transcripts <path>  Rolling ASR transcript log (default: <AGY_SENSE_DIR>/audio/transcripts.jsonl)
+      --unmarked-window <s> Override max silence gap (seconds) for [unmarked-asr] in --wait-next (default: 45)
+      --no-spawn-asr        In --ring mode, do not auto-spawn --asr-daemon (e.g. when externally supervised)
                             (AGY_SENSE_DIR defaults to ~/Library/Application Support/AgySense)
       --session <id>        Session/conversation ID for cursor & active marker
       --paths-only          In --wait-next, print only .m4a paths without hot [activity]/[frame]/[asr] context
@@ -335,8 +365,20 @@ func parseArgs() -> Config {
             cfg.mode = .ring
         case "--daemon":
             cfg.mode = .daemon
+        case "--asr-daemon":
+            cfg.mode = .asrDaemon
+        case "--no-spawn-asr":
+            cfg.noSpawnAsr = true
         case "--status":
             cfg.mode = .status
+        case "--context":
+            cfg.mode = .context
+        case "--unmarked-window":
+            i += 1
+            guard i < args.count, let s = TimeInterval(args[i]), s >= 0 else {
+                fputs("Invalid --unmarked-window\n", stderr); exit(1)
+            }
+            cfg.unmarkedWindowOverride = s
         case "--stop-daemon":
             cfg.mode = .stopDaemon
         case "--timeline":
@@ -497,6 +539,10 @@ func parseArgs() -> Config {
             i += 1
             guard i < args.count else { fputs("Missing --inbox\n", stderr); exit(1) }
             cfg.inboxPath = (args[i] as NSString).expandingTildeInPath
+        case "--transcripts":
+            i += 1
+            guard i < args.count else { fputs("Missing --transcripts\n", stderr); exit(1) }
+            cfg.transcriptsPath = (args[i] as NSString).expandingTildeInPath
         case "--prefix":
             i += 1
             guard i < args.count else { fputs("Missing --prefix\n", stderr); exit(1) }
@@ -877,6 +923,929 @@ func extractHotFrame(at ts: Double) -> String? {
     return path
 }
 
+// MARK: - Window/Overlay Context Capture & Declarative Context Rules
+
+struct OverlayAppInfo: Equatable {
+    let app: String
+    let bundleId: String
+    let window: String
+}
+
+struct WindowContextSnapshot: Equatable {
+    var app: String
+    var bundleId: String
+    var window: String
+    var overlays: [OverlayAppInfo]
+
+    static let empty = WindowContextSnapshot(app: "", bundleId: "", window: "", overlays: [])
+
+    mutating func merge(from other: WindowContextSnapshot) {
+        if !other.app.isEmpty {
+            self.app = other.app
+            self.bundleId = other.bundleId
+            if !other.window.isEmpty {
+                self.window = other.window
+            }
+        }
+        for ov in other.overlays {
+            let exists = self.overlays.contains {
+                $0.app.caseInsensitiveCompare(ov.app) == .orderedSame &&
+                $0.bundleId.caseInsensitiveCompare(ov.bundleId) == .orderedSame &&
+                $0.window == ov.window
+            }
+            if !exists {
+                self.overlays.append(ov)
+            }
+        }
+    }
+}
+
+enum ContextScope: String {
+    case any = "any"
+    case frontmost = "frontmost"
+    case overlay = "overlay"
+}
+
+enum UnmarkedPolicy: String {
+    case tag = "tag"
+    case fold = "fold"
+    case suppress = "suppress"
+    case drop = "drop"
+}
+
+struct ContextRule {
+    let tag: String
+    let scope: ContextScope
+    let apps: [String]
+    let bundleIds: [String]
+    let windows: [String]
+    let unmarked: UnmarkedPolicy
+    let isDefault: Bool
+}
+
+struct AudioContextConfig {
+    let rules: [ContextRule]
+    let customRuleCount: Int
+    let includeDefaults: Bool
+    let unmarkedMaxGapSeconds: Double
+    let unmarkedLookbackSeconds: Double
+}
+
+struct ContextEvaluation {
+    let badges: [String]       // e.g. ["dictation:Spokenly"] or ["meeting"]
+    let tags: [String]         // e.g. ["dictation"]
+    let policy: UnmarkedPolicy
+    let matchedRuleTag: String?
+}
+
+func globMatch(pattern rawPattern: String, text rawText: String) -> Bool {
+    let p = Array(rawPattern.lowercased())
+    let s = Array(rawText.lowercased())
+    var pi = 0
+    var si = 0
+    var starIdx = -1
+    var matchIdx = 0
+    while si < s.count {
+        if pi < p.count && (p[pi] == "?" || p[pi] == s[si]) {
+            pi += 1
+            si += 1
+        } else if pi < p.count && p[pi] == "*" {
+            starIdx = pi
+            matchIdx = si
+            pi += 1
+        } else if starIdx != -1 {
+            pi = starIdx + 1
+            matchIdx += 1
+            si = matchIdx
+        } else {
+            return false
+        }
+    }
+    while pi < p.count && p[pi] == "*" {
+        pi += 1
+    }
+    return pi == p.count
+}
+
+func matchAppOrBundlePattern(_ pattern: String, against value: String) -> Bool {
+    guard !pattern.isEmpty, !value.isEmpty else { return false }
+    if pattern.contains("*") || pattern.contains("?") {
+        return globMatch(pattern: pattern, text: value)
+    }
+    return value.caseInsensitiveCompare(pattern) == .orderedSame
+}
+
+func matchWindowPattern(_ pattern: String, against value: String) -> Bool {
+    guard !pattern.isEmpty, !value.isEmpty else { return false }
+    if pattern.contains("*") || pattern.contains("?") {
+        return globMatch(pattern: pattern, text: value)
+    }
+    return value.lowercased().contains(pattern.lowercased())
+}
+
+func builtInContextRules() -> [ContextRule] {
+    [
+        ContextRule(
+            tag: "dictation",
+            scope: .overlay,
+            apps: [
+                "Spokenly",
+                "Superwhisper",
+                "Wispr Flow",
+                "MacWhisper",
+                "VoiceInk",
+                "Aqua Voice",
+                "Dictation",
+            ],
+            bundleIds: [
+                "app.spokenly*",
+                "com.superwhisper*",
+                "*wispr*",
+                "com.goodsnooze.MacWhisper*",
+                "*voiceink*",
+                "*aquavoice*",
+                "com.apple.SpeechRecognitionCore*",
+            ],
+            windows: [],
+            unmarked: .suppress,
+            isDefault: true
+        ),
+        ContextRule(
+            tag: "meeting",
+            scope: .any,
+            apps: [
+                "zoom.us",
+                "FaceTime",
+                "Microsoft Teams",
+                "Webex",
+                "Around",
+            ],
+            bundleIds: [
+                "us.zoom.xos*",
+                "com.apple.FaceTime",
+                "com.microsoft.teams*",
+                "com.cisco.webex*",
+            ],
+            windows: [],
+            unmarked: .tag,
+            isDefault: true
+        ),
+        ContextRule(
+            tag: "meeting",
+            scope: .any,
+            apps: [],
+            bundleIds: [],
+            windows: [
+                "Google Meet",
+                "Meet - ",
+                "Zoom Meeting",
+                "Slack | Huddle",
+                "Huddle —",
+            ],
+            unmarked: .tag,
+            isDefault: true
+        ),
+    ]
+}
+
+func parseStringList(_ raw: Any?) -> [String] {
+    if let s = raw as? String {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? [] : [trimmed]
+    }
+    if let arr = raw as? [Any] {
+        return arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+    return []
+}
+
+private let contextConfigLock = NSLock()
+private var cachedContextConfigPath: String = ""
+private var cachedContextConfigMtime: Double = -1
+private var cachedContextConfigValue: AudioContextConfig? = nil
+
+func loadAudioContextConfig() -> AudioContextConfig {
+    let path = agyConfigFilePath()
+    var st = stat()
+    let mtime: Double
+    if stat(path, &st) == 0 {
+        mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+    } else {
+        mtime = -2
+    }
+
+    contextConfigLock.lock()
+    if let cached = cachedContextConfigValue,
+       cachedContextConfigPath == path,
+       cachedContextConfigMtime == mtime {
+        contextConfigLock.unlock()
+        return cached
+    }
+    contextConfigLock.unlock()
+
+    var includeDefaults = true
+    var unmarkedMaxGap: Double = 45.0
+    var unmarkedLookback: Double = 90.0
+    var customRules: [ContextRule] = []
+
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+       let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let inc = root["default_context_rules"] as? Bool {
+            includeDefaults = inc
+        }
+        if let g = (root["unmarked_max_gap_seconds"] as? NSNumber)?.doubleValue, g >= 0 {
+            unmarkedMaxGap = g
+        }
+        if let lb = (root["unmarked_lookback_seconds"] as? NSNumber)?.doubleValue, lb >= 0 {
+            unmarkedLookback = lb
+        }
+        if let rawRules = root["context_rules"] as? [[String: Any]] {
+            for r in rawRules {
+                let tag = (r["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !tag.isEmpty else { continue }
+                let matchObj = (r["match"] as? [String: Any]) ?? r
+                let scopeRaw = (matchObj["scope"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "any"
+                let scope = ContextScope(rawValue: scopeRaw) ?? .any
+                let apps = parseStringList(matchObj["app"])
+                let bundleIds = parseStringList(matchObj["bundle_id"])
+                let windows = parseStringList(matchObj["window"])
+                guard !apps.isEmpty || !bundleIds.isEmpty || !windows.isEmpty else { continue }
+                let policyRaw = (r["unmarked"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "tag"
+                let policy = UnmarkedPolicy(rawValue: policyRaw) ?? .tag
+                customRules.append(ContextRule(
+                    tag: tag,
+                    scope: scope,
+                    apps: apps,
+                    bundleIds: bundleIds,
+                    windows: windows,
+                    unmarked: policy,
+                    isDefault: false
+                ))
+            }
+        }
+    }
+
+    if unmarkedLookback < unmarkedMaxGap {
+        unmarkedLookback = unmarkedMaxGap
+    }
+
+    let allRules = includeDefaults ? (customRules + builtInContextRules()) : customRules
+    let cfg = AudioContextConfig(
+        rules: allRules,
+        customRuleCount: customRules.count,
+        includeDefaults: includeDefaults,
+        unmarkedMaxGapSeconds: unmarkedMaxGap,
+        unmarkedLookbackSeconds: unmarkedLookback
+    )
+
+    contextConfigLock.lock()
+    cachedContextConfigPath = path
+    cachedContextConfigMtime = mtime
+    cachedContextConfigValue = cfg
+    contextConfigLock.unlock()
+    return cfg
+}
+
+func matchRule(_ rule: ContextRule, candidate: (app: String, bundleId: String, window: String)) -> Bool {
+    let hasAppFilter = !rule.apps.isEmpty || !rule.bundleIds.isEmpty
+    if hasAppFilter {
+        let appHit = rule.apps.contains { matchAppOrBundlePattern($0, against: candidate.app) }
+        let bidHit = rule.bundleIds.contains { matchAppOrBundlePattern($0, against: candidate.bundleId) }
+        if !appHit && !bidHit { return false }
+    }
+    if !rule.windows.isEmpty {
+        let winHit = rule.windows.contains { matchWindowPattern($0, against: candidate.window) }
+        if !winHit { return false }
+    }
+    return true
+}
+
+func evaluateContextRules(snapshot: WindowContextSnapshot, config: AudioContextConfig) -> ContextEvaluation {
+    var badges: [String] = []
+    var tags: [String] = []
+    var effectivePolicy: UnmarkedPolicy = .tag
+    var matchedRuleTag: String? = nil
+
+    for rule in config.rules {
+        var matchedOverlayApp: String? = nil
+        var didMatch = false
+
+        if rule.scope == .any || rule.scope == .frontmost {
+            if !snapshot.app.isEmpty || !snapshot.bundleId.isEmpty || !snapshot.window.isEmpty {
+                if matchRule(rule, candidate: (snapshot.app, snapshot.bundleId, snapshot.window)) {
+                    didMatch = true
+                }
+            }
+        }
+        if !didMatch && (rule.scope == .any || rule.scope == .overlay) {
+            for ov in snapshot.overlays {
+                if matchRule(rule, candidate: (ov.app, ov.bundleId, ov.window)) {
+                    didMatch = true
+                    matchedOverlayApp = ov.app
+                    break
+                }
+            }
+        }
+
+        if didMatch {
+            if matchedRuleTag == nil {
+                matchedRuleTag = rule.tag
+                effectivePolicy = rule.unmarked
+            }
+            if !tags.contains(rule.tag) {
+                tags.append(rule.tag)
+            }
+            let badge: String
+            if let ovApp = matchedOverlayApp, !ovApp.isEmpty,
+               ovApp.caseInsensitiveCompare(snapshot.app) != .orderedSame {
+                badge = "\(rule.tag):\(ovApp)"
+            } else {
+                badge = rule.tag
+            }
+            if !badges.contains(badge) {
+                badges.append(badge)
+            }
+        }
+    }
+
+    return ContextEvaluation(badges: badges, tags: tags, policy: effectivePolicy, matchedRuleTag: matchedRuleTag)
+}
+
+func formatContextBadges(app: String, badges: [String]) -> String {
+    var parts: [String] = []
+    if !app.isEmpty {
+        parts.append("[app:\(app)]")
+    }
+    for b in badges {
+        parts.append("[context:\(b)]")
+    }
+    return parts.joined(separator: " ")
+}
+
+func isTrivialFillerSpeech(_ raw: String) -> Bool {
+    let fillerWords: Set<String> = [
+        "嗯", "啊", "呃", "哦", "唔", "唉", "噢", "哈", "诶", "欸", "呵", "哼", "嘿", "呀", "哎",
+        "um", "uh", "hmm", "hm", "ah", "oh", "er", "erm", "mhm",
+    ]
+    let punctSet = CharacterSet.whitespacesAndNewlines
+        .union(.punctuationCharacters)
+        .union(.symbols)
+    let stripped = raw.unicodeScalars.filter { !punctSet.contains($0) }
+    let cleaned = String(String.UnicodeScalarView(stripped))
+    if cleaned.isEmpty { return true }
+
+    let tokens = raw
+        .components(separatedBy: punctSet)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+    if tokens.isEmpty { return true }
+
+    // Check if every token (or every CJK char inside it) is purely filler
+    var nonFillerChars = 0
+    for tok in tokens {
+        if fillerWords.contains(tok) { continue }
+        for ch in tok {
+            if !fillerWords.contains(String(ch)) {
+                nonFillerChars += 1
+            }
+        }
+    }
+    return nonFillerChars < 2
+}
+
+final class WindowContextCollector {
+    private let lock = NSLock()
+    private var pidBundleCache: [Int32: String] = [:]
+    private var frontPid: Int32 = 0
+    private var frontApp: String = ""
+    private var frontBundleId: String = ""
+
+    private let ignoredOwners: Set<String> = [
+        "Window Server",
+        "Dock",
+        "Control Center",
+        "Notification Center",
+        "SystemUIServer",
+        "TextInputMenuAgent",
+        "Spotlight",
+    ]
+    private let ignoredBundleIds: Set<String> = [
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.systemuiserver",
+        "com.apple.TextInputMenuAgent",
+        "com.apple.Spotlight",
+        "com.apple.dock",
+    ]
+
+    func updateFrontmost(app: NSRunningApplication?) {
+        guard let app else { return }
+        let pid = app.processIdentifier
+        let name = app.localizedName ?? ""
+        let bid = app.bundleIdentifier ?? ""
+        lock.lock()
+        frontPid = pid
+        frontApp = name
+        frontBundleId = bid
+        if !bid.isEmpty { pidBundleCache[pid] = bid }
+        lock.unlock()
+    }
+
+    func refreshFrontmostSyncOnMain() {
+        if Thread.isMainThread {
+            updateFrontmost(app: NSWorkspace.shared.frontmostApplication)
+        } else {
+            DispatchQueue.main.sync {
+                self.updateFrontmost(app: NSWorkspace.shared.frontmostApplication)
+            }
+        }
+    }
+
+    private func bundleId(for pid: Int32) -> String {
+        lock.lock()
+        if let cached = pidBundleCache[pid] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        lock.lock()
+        if pidBundleCache.count > 256 {
+            pidBundleCache.removeAll(keepingCapacity: true)
+        }
+        pidBundleCache[pid] = bid
+        lock.unlock()
+        return bid
+    }
+
+    func captureSnapshot() -> WindowContextSnapshot {
+        lock.lock()
+        let curFrontPid = frontPid
+        let curFrontApp = frontApp
+        let curFrontBid = frontBundleId
+        lock.unlock()
+
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let rawList = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
+        let selfPid = getpid()
+
+        var frontWindowTitle = ""
+        var resolvedFrontPid = curFrontPid
+        var resolvedFrontApp = curFrontApp
+        var resolvedFrontBid = curFrontBid
+        var sawFrontLayer0 = false
+        var overlays: [OverlayAppInfo] = []
+        var seenOverlayKeys = Set<String>()
+
+        // First pass: locate frontmost normal window if frontPid is known
+        for w in rawList {
+            let pid = (w[kCGWindowOwnerPID as String] as? Int32) ?? 0
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let bounds = (w[kCGWindowBounds as String] as? [String: Any]) ?? [:]
+            let width = (bounds["Width"] as? Double) ?? 0
+            let height = (bounds["Height"] as? Double) ?? 0
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let name = (w[kCGWindowName as String] as? String) ?? ""
+
+            guard alpha > 0.01, layer == 0, width >= 60, height >= 40 else { continue }
+            if resolvedFrontPid > 0 {
+                if pid == resolvedFrontPid && frontWindowTitle.isEmpty {
+                    frontWindowTitle = cleanHotSnippet(name, limit: 160)
+                    break
+                }
+            } else if !ignoredOwners.contains(owner) && pid != selfPid {
+                resolvedFrontPid = pid
+                resolvedFrontApp = owner
+                resolvedFrontBid = bundleId(for: pid)
+                frontWindowTitle = cleanHotSnippet(name, limit: 160)
+                break
+            }
+        }
+
+        // Second pass: collect active visible floating / above-frontmost overlays
+        for w in rawList {
+            let pid = (w[kCGWindowOwnerPID as String] as? Int32) ?? 0
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let bounds = (w[kCGWindowBounds as String] as? [String: Any]) ?? [:]
+            let width = (bounds["Width"] as? Double) ?? 0
+            let height = (bounds["Height"] as? Double) ?? 0
+            let y = (bounds["Y"] as? Double) ?? 0
+            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let name = (w[kCGWindowName as String] as? String) ?? ""
+
+            if layer == 0 && pid == resolvedFrontPid && width >= 60 && height >= 40 && alpha > 0.01 {
+                sawFrontLayer0 = true
+                continue
+            }
+
+            guard alpha > 0.01, layer >= 0, layer < 2000, width >= 24, height >= 12 else { continue }
+            guard pid != selfPid, pid != resolvedFrontPid else { continue }
+            guard !owner.isEmpty, !ignoredOwners.contains(owner) else { continue }
+
+            // Exclude macOS menu-bar NSStatusItem icons (layer 25, top strip, narrow or named Item-0)
+            let isMenuBarStatusIcon = (layer == 25 && y <= 12 && height <= 38 && (name == "Item-0" || width <= 130))
+            if isMenuBarStatusIcon { continue }
+
+            // Only windows floating above normal layer OR normal-layer HUDs stacked IN FRONT OF frontmost window
+            let isFloatingOrAboveFront = (layer > 0) || (layer == 0 && !sawFrontLayer0)
+            guard isFloatingOrAboveFront else { continue }
+
+            let bid = bundleId(for: pid)
+            if ignoredBundleIds.contains(bid) { continue }
+            // Skip macOS passive full-screen Screenshot backdrop and own untitled edge-glow overlay
+            if bid == "com.apple.screencaptureui" && name.isEmpty { continue }
+            if (owner == "AgySense" || owner == "agy-screen") && name.isEmpty { continue }
+            // Skip tiny macOS Caps-Lock / input-source cursor badge
+            if bid == "com.apple.TextInputUI.xpc.CursorUIViewService" && width < 60 && height < 32 { continue }
+
+            let cleanName = cleanHotSnippet(name, limit: 120)
+            let key = "\(owner.lowercased())|\(bid.lowercased())|\(cleanName)"
+            if seenOverlayKeys.insert(key).inserted {
+                overlays.append(OverlayAppInfo(app: owner, bundleId: bid, window: cleanName))
+            }
+        }
+
+        return WindowContextSnapshot(
+            app: resolvedFrontApp,
+            bundleId: resolvedFrontBid,
+            window: frontWindowTitle,
+            overlays: overlays
+        )
+    }
+}
+
+func lookupHistoricalFrontmostContext(fromTs: Double, toTs: Double) -> WindowContextSnapshot {
+    let senseScreen = defaultSenseRootDir() + "/screen/events.jsonl"
+    guard let text = try? String(contentsOfFile: senseScreen, encoding: .utf8) else { return .empty }
+    var bestApp = ""
+    var bestBid = ""
+    var bestWin = ""
+    let midTs = (fromTs + toTs) / 2.0
+    var bestDist = Double.greatestFiniteMagnitude
+    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        guard let data = rawLine.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ts = obj["ts"] as? Double else { continue }
+        if ts < fromTs - 60.0 || ts > toTs + 5.0 { continue }
+        let dist = abs(ts - midTs)
+        if dist < bestDist {
+            bestDist = dist
+            bestApp = obj["app"] as? String ?? ""
+            bestBid = obj["bundleId"] as? String ?? ""
+            bestWin = obj["window"] as? String ?? ""
+        }
+    }
+    return WindowContextSnapshot(app: bestApp, bundleId: bestBid, window: bestWin, overlays: [])
+}
+
+// MARK: - Warm Resident ASR Runtime, Socket RPC & Rolling Transcripts
+
+struct LocalSherpaRuntime {
+    let backend: AsrBackend
+    let libDir: String
+    let modelPath: String
+    let tokensPath: String
+}
+
+struct TranscriptEntry {
+    let ts: Double
+    let startTs: Double
+    let endTs: Double
+    let duration: Double
+    let source: String
+    let backend: String
+    let lang: String
+    let event: String
+    let text: String
+    let app: String
+    let bundleId: String
+    let window: String
+    let overlays: [OverlayAppInfo]
+    let tags: [String]
+
+    var contextSnapshot: WindowContextSnapshot {
+        WindowContextSnapshot(app: app, bundleId: bundleId, window: window, overlays: overlays)
+    }
+}
+
+func cleanSherpaTag(_ raw: String) -> String {
+    raw.replacingOccurrences(of: "<|", with: "")
+        .replacingOccurrences(of: "|>", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func isWarmAsrEnabledInConfig() -> Bool {
+    if let env = ProcessInfo.processInfo.environment["AGY_ASR_RESIDENT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       !env.isEmpty {
+        return !(env == "0" || env == "false" || env == "off" || env == "no")
+    }
+    let path = agyConfigFilePath()
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return true
+    }
+    if let b = obj["asr_resident"] as? Bool { return b }
+    if let s = obj["asr_resident"] as? String {
+        let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !(lower == "0" || lower == "false" || lower == "off" || lower == "no")
+    }
+    return true
+}
+
+func resolveSherpaLibDir() -> String? {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    let candidates = [
+        home + "/.local/share/agy-sense/sherpa-onnx/lib",
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+    ]
+    for dir in candidates {
+        if fm.fileExists(atPath: dir + "/libsherpa-onnx-c-api.dylib") &&
+            fm.fileExists(atPath: dir + "/libonnxruntime.dylib") {
+            return dir
+        }
+    }
+    return nil
+}
+
+func resolveLocalSherpaRuntime(preferred: AsrBackend = .auto, customModelDir: String = "") -> LocalSherpaRuntime? {
+    guard let libDir = resolveSherpaLibDir() else { return nil }
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    let senseDir = home + "/.local/share/agy-sense/models/sense-voice-int8"
+    let paraDir = home + "/.local/share/agy-sense/models/paraformer-zh-small"
+
+    var requested = preferred
+    if requested == .auto {
+        let requestedRaw = ProcessInfo.processInfo.environment["AGY_ASR_BACKEND"]
+            ?? loadAsrUserConfig()["asr_backend"]
+            ?? "auto"
+        requested = AsrBackend(rawValue: requestedRaw.lowercased()) ?? .auto
+    }
+
+    func makeRuntime(_ backend: AsrBackend, _ dir: String) -> LocalSherpaRuntime? {
+        let modelPath = dir + "/model.int8.onnx"
+        let tokensPath = dir + "/tokens.txt"
+        guard fm.fileExists(atPath: modelPath), fm.fileExists(atPath: tokensPath) else { return nil }
+        return LocalSherpaRuntime(backend: backend, libDir: libDir, modelPath: modelPath, tokensPath: tokensPath)
+    }
+
+    switch requested {
+    case .apple:
+        return nil
+    case .sensevoice:
+        return makeRuntime(.sensevoice, customModelDir.isEmpty ? senseDir : customModelDir)
+    case .paraformer:
+        return makeRuntime(.paraformer, customModelDir.isEmpty ? paraDir : customModelDir)
+    case .auto:
+        if let rt = makeRuntime(.sensevoice, senseDir) { return rt }
+        if let rt = makeRuntime(.paraformer, paraDir) { return rt }
+        return nil
+    }
+}
+
+func loadTranscriptEntries(path: String, source: String? = nil, minEndTs: Double? = nil) -> [TranscriptEntry] {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    var entries: [TranscriptEntry] = []
+    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+        guard let data = rawLine.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let startTs = obj["start_ts"] as? Double,
+              let endTs = obj["end_ts"] as? Double,
+              let txt = obj["text"] as? String else { continue }
+        let src = obj["source"] as? String ?? "mic"
+        if let filterSrc = source, src != filterSrc { continue }
+        if let minE = minEndTs, endTs < minE { continue }
+        let cleaned = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { continue }
+
+        var overlays: [OverlayAppInfo] = []
+        if let rawOverlays = obj["overlays"] as? [[String: Any]] {
+            for ov in rawOverlays {
+                let oa = ov["app"] as? String ?? ""
+                let ob = ov["bundle_id"] as? String ?? ""
+                let ow = ov["window"] as? String ?? ""
+                if !oa.isEmpty || !ob.isEmpty {
+                    overlays.append(OverlayAppInfo(app: oa, bundleId: ob, window: ow))
+                }
+            }
+        }
+        let tags = (obj["tags"] as? [String]) ?? []
+
+        entries.append(TranscriptEntry(
+            ts: obj["ts"] as? Double ?? endTs,
+            startTs: startTs,
+            endTs: endTs,
+            duration: obj["duration"] as? Double ?? max(0.0, endTs - startTs),
+            source: src,
+            backend: obj["backend"] as? String ?? "",
+            lang: obj["lang"] as? String ?? "",
+            event: obj["event"] as? String ?? "",
+            text: cleaned,
+            app: obj["app"] as? String ?? "",
+            bundleId: obj["bundle_id"] as? String ?? "",
+            window: obj["window"] as? String ?? "",
+            overlays: overlays,
+            tags: tags
+        ))
+    }
+    return entries.sorted { $0.startTs < $1.startTs }
+}
+
+func serializeTranscriptEntry(_ entry: TranscriptEntry) -> String? {
+    var obj: [String: Any] = [
+        "ts": (entry.ts * 1000).rounded() / 1000,
+        "start_ts": (entry.startTs * 1000).rounded() / 1000,
+        "end_ts": (entry.endTs * 1000).rounded() / 1000,
+        "duration": (entry.duration * 100).rounded() / 100,
+        "source": entry.source,
+        "backend": entry.backend,
+        "lang": entry.lang,
+        "event": entry.event,
+        "text": entry.text,
+    ]
+    if !entry.app.isEmpty { obj["app"] = entry.app }
+    if !entry.bundleId.isEmpty { obj["bundle_id"] = entry.bundleId }
+    if !entry.window.isEmpty { obj["window"] = entry.window }
+    if !entry.overlays.isEmpty {
+        obj["overlays"] = entry.overlays.map { ov -> [String: String] in
+            var d: [String: String] = ["app": ov.app]
+            if !ov.bundleId.isEmpty { d["bundle_id"] = ov.bundleId }
+            if !ov.window.isEmpty { d["window"] = ov.window }
+            return d
+        }
+    }
+    if !entry.tags.isEmpty { obj["tags"] = entry.tags }
+
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+          let line = String(data: data, encoding: .utf8) else {
+        return nil
+    }
+    return line
+}
+
+func makeUnixSockAddr(path: String) -> sockaddr_un? {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let utf8 = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard utf8.count < maxLen else { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        rawBuf.initializeMemory(as: UInt8.self, repeating: 0)
+        for (i, b) in utf8.enumerated() {
+            rawBuf[i] = b
+        }
+    }
+    return addr
+}
+
+func setSocketTimeouts(fd: Int32, seconds: Double) {
+    let clamped = max(0.1, seconds)
+    let sec = Int(clamped)
+    let usec = Int32((clamped - Double(sec)) * 1_000_000.0)
+    var tv = timeval(tv_sec: sec, tv_usec: usec)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+}
+
+func queryWarmAsrSocket(payload: [String: Any], timeoutSeconds: Double = 2.0) -> [String: Any]? {
+    let sockPath = asrSocketPath()
+    guard FileManager.default.fileExists(atPath: sockPath) else { return nil }
+    guard var addr = makeUnixSockAddr(path: sockPath) else { return nil }
+    guard var reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return nil }
+    reqData.append(UInt8(ascii: "\n"))
+
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    setSocketTimeouts(fd: fd, seconds: timeoutSeconds)
+
+    let connectRes = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+            connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard connectRes == 0 else { return nil }
+
+    var sent = 0
+    let writeOK = reqData.withUnsafeBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return false }
+        while sent < reqData.count {
+            let n = write(fd, base.advanced(by: sent), reqData.count - sent)
+            if n <= 0 { return false }
+            sent += n
+        }
+        return true
+    }
+    guard writeOK else { return nil }
+
+    var respData = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while respData.count < 262_144 {
+        let n = read(fd, &buf, buf.count)
+        if n <= 0 { break }
+        respData.append(buf, count: n)
+        if buf[0..<n].contains(UInt8(ascii: "\n")) { break }
+    }
+    guard !respData.isEmpty else { return nil }
+    if let nl = respData.firstIndex(of: UInt8(ascii: "\n")) {
+        respData = respData.prefix(nl)
+    }
+    return (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
+}
+
+func readSamplesFromAudioFile(path: String) -> [Int16] {
+    guard FileManager.default.fileExists(atPath: path),
+          let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else {
+        return []
+    }
+    let srcFormat = file.processingFormat
+    guard srcFormat.sampleRate > 0 else { return [] }
+    guard let targetFormat = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: kSampleRate,
+        channels: 1,
+        interleaved: true
+    ) else {
+        return []
+    }
+
+    let totalFrames = AVAudioFrameCount(max(0, file.length))
+    guard totalFrames > 0 else { return [] }
+    let chunkFrames: AVAudioFrameCount = 32_768
+    var output: [Int16] = []
+    output.reserveCapacity(Int(Double(totalFrames) * (kSampleRate / srcFormat.sampleRate)) + 1024)
+
+    if abs(srcFormat.sampleRate - kSampleRate) < 1.0 && srcFormat.channelCount == 1 {
+        guard let buf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkFrames) else { return [] }
+        while file.framePosition < file.length {
+            buf.frameLength = 0
+            do {
+                try file.read(into: buf, frameCount: chunkFrames)
+            } catch {
+                break
+            }
+            let n = Int(buf.frameLength)
+            if n == 0 { break }
+            if let ch = buf.floatChannelData?[0] {
+                for i in 0..<n {
+                    let clamped = max(-1.0, min(1.0, ch[i]))
+                    output.append(Int16(clamping: Int32((clamped * 32767.0).rounded())))
+                }
+            }
+        }
+        return output
+    }
+
+    guard let converter = AVAudioConverter(from: srcFormat, to: targetFormat) else { return [] }
+    guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkFrames) else { return [] }
+    let ratio = kSampleRate / srcFormat.sampleRate
+    let outCap = AVAudioFrameCount(ceil(Double(chunkFrames) * ratio)) + 64
+    guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return [] }
+
+    var reachedEOF = false
+    while !reachedEOF {
+        outBuf.frameLength = 0
+        var convErr: NSError?
+        let status = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+            if file.framePosition >= file.length {
+                reachedEOF = true
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            inBuf.frameLength = 0
+            do {
+                try file.read(into: inBuf, frameCount: chunkFrames)
+                if inBuf.frameLength == 0 {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return inBuf
+            } catch {
+                reachedEOF = true
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+        }
+        if status == .error { break }
+        let n = Int(outBuf.frameLength)
+        if n > 0, let ptr = outBuf.int16ChannelData?[0] {
+            output.append(contentsOf: UnsafeBufferPointer(start: ptr, count: n))
+        }
+        if status == .endOfStream { break }
+    }
+    return output
+}
+
 func resolveLocalSherpaModelForHotAsr() -> (AsrBackend, String)? {
     guard resolveSherpaBinary() != nil else { return nil }
     let fm = FileManager.default
@@ -905,7 +1874,40 @@ func resolveLocalSherpaModelForHotAsr() -> (AsrBackend, String)? {
 
 func runHotAsrPreview(entry: InboxEntry, startTs: Double, endTs: Double, config: Config) -> String? {
     let dur = max(entry.duration, endTs - startTs)
-    guard dur >= 0.25, dur <= 45.0 else { return nil }
+    guard dur >= 0.25 else { return nil }
+
+    // 1. Fast path: query warm resident ASR daemon (works for any duration, ~0-250ms)
+    if let resp = queryWarmAsrSocket(
+        payload: [
+            "op": "flush_range",
+            "start_ts": startTs,
+            "end_ts": endTs,
+            "source": "mic",
+            "audio_path": entry.path,
+        ],
+        timeoutSeconds: 3.2
+    ), (resp["ok"] as? Bool) == true {
+        if let rawText = resp["text"] as? String {
+            let cleaned = cleanHotSnippet(rawText, limit: 800)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return nil
+    }
+
+    // 2. Fallback: read pre-computed rolling transcripts.jsonl if present
+    let cached = loadTranscriptEntries(path: config.transcriptsPath, source: "mic", minEndTs: startTs - 0.5)
+    let matched = cached.filter { seg in
+        let overlap = min(seg.endTs, endTs) - max(seg.startTs, startTs)
+        let minNeed = min(0.25, max(0.10, (seg.endTs - seg.startTs) * 0.35))
+        return overlap >= minNeed
+    }
+    if !matched.isEmpty {
+        let joined = cleanHotSnippet(matched.map { $0.text }.joined(separator: " "), limit: 800)
+        if !joined.isEmpty { return joined }
+    }
+
+    // 3. Cold-start CLI fallback only when daemon is not running (capped at 45s)
+    guard dur <= 45.0 else { return nil }
     guard let bin = resolveSherpaBinary(),
           let (backend, modelDir) = resolveLocalSherpaModelForHotAsr() else {
         return nil
@@ -941,7 +1943,7 @@ func runHotAsrPreview(entry: InboxEntry, startTs: Double, endTs: Double, config:
 
     var args: [String] = [
         "--tokens=\(tokensPath)",
-        "--num-threads=6",
+        "--num-threads=4",
     ]
     if backend == .sensevoice {
         args.append("--sense-voice-model=\(modelPath)")
@@ -974,11 +1976,124 @@ func runHotAsrPreview(entry: InboxEntry, startTs: Double, endTs: Double, config:
         let cleaned = t.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleaned.isEmpty { texts.append(cleaned) }
     }
-    let joined = cleanHotSnippet(texts.joined(separator: " "), limit: 320)
+    let joined = cleanHotSnippet(texts.joined(separator: " "), limit: 800)
     return joined.isEmpty ? nil : joined
 }
 
+func findUnmarkedPriorSpeechLines(
+    entryStartTs: Double,
+    config: Config,
+    inboxEntries: [InboxEntry],
+    metaEntries: [InboxEntry]
+) -> [String] {
+    let ctxCfg = loadAudioContextConfig()
+    let maxGap = config.unmarkedWindowOverride ?? ctxCfg.unmarkedMaxGapSeconds
+    let maxLookback = max(maxGap, config.unmarkedWindowOverride ?? ctxCfg.unmarkedLookbackSeconds)
+    guard maxGap > 0 else { return [] }
+
+    let allCommitted = inboxEntries + metaEntries
+    let prevCommittedEnd = inboxEntries
+        .compactMap { $0.endTs ?? $0.ts }
+        .filter { $0 < entryStartTs - 0.5 }
+        .max()
+    let lookbackStart = max(prevCommittedEnd ?? (entryStartTs - maxLookback), entryStartTs - maxLookback)
+    let lookbackEnd = entryStartTs - 0.5
+    guard lookbackEnd > lookbackStart + 0.5 else { return [] }
+
+    let transcripts = loadTranscriptEntries(path: config.transcriptsPath, source: "mic", minEndTs: lookbackStart)
+    let unmarked = transcripts.filter { seg in
+        guard seg.endTs > lookbackStart && seg.startTs < lookbackEnd else { return false }
+        for c in allCommitted {
+            let cs = c.startTs ?? (c.ts - c.duration)
+            let ce = c.endTs ?? c.ts
+            if min(seg.endTs, ce) - max(seg.startTs, cs) >= 0.3 {
+                return false
+            }
+        }
+        return true
+    }
+    guard !unmarked.isEmpty else { return [] }
+
+    struct Block {
+        var startTs: Double
+        var endTs: Double
+        var texts: [String]
+        var app: String
+        var badges: [String]
+        var policy: UnmarkedPolicy
+        var matchedRuleTag: String?
+    }
+    var blocks: [Block] = []
+    for seg in unmarked {
+        let eval = evaluateContextRules(snapshot: seg.contextSnapshot, config: ctxCfg)
+        if eval.policy == .suppress || eval.policy == .drop {
+            continue
+        }
+        if var last = blocks.last,
+           seg.startTs - last.endTs <= 5.0,
+           last.policy == eval.policy,
+           last.matchedRuleTag == eval.matchedRuleTag {
+            last.endTs = max(last.endTs, seg.endTs)
+            last.texts.append(seg.text)
+            if last.app.isEmpty && !seg.app.isEmpty { last.app = seg.app }
+            for b in eval.badges where !last.badges.contains(b) { last.badges.append(b) }
+            blocks[blocks.count - 1] = last
+        } else {
+            blocks.append(Block(
+                startTs: seg.startTs,
+                endTs: seg.endTs,
+                texts: [seg.text],
+                app: seg.app,
+                badges: eval.badges,
+                policy: eval.policy,
+                matchedRuleTag: eval.matchedRuleTag
+            ))
+        }
+    }
+
+    // Enforce max silence gap before the committed clip & drop trivial filler sighs
+    let filtered = blocks.filter { b in
+        let gap = max(0.0, entryStartTs - b.endTs)
+        guard gap <= maxGap else { return false }
+        let joined = b.texts.joined(separator: " ")
+        if b.policy != .fold && isTrivialFillerSpeech(joined) {
+            return false
+        }
+        return true
+    }
+    guard !filtered.isEmpty else { return [] }
+
+    let recent = filtered.count > 3 ? Array(filtered.suffix(3)) : filtered
+    return recent.map { b in
+        let dur = max(0.1, b.endTs - b.startTs)
+        let gap = max(0.0, entryStartTs - b.endTs)
+        let badgeStr = formatContextBadges(app: b.app, badges: b.badges)
+        let badgePart = badgeStr.isEmpty ? "" : "\(badgeStr), "
+        let body: String
+        if b.policy == .fold {
+            let tagLabel = b.matchedRuleTag ?? "rule"
+            body = "(folded by rule '\(tagLabel)' — inspect via agy-ptt --timeline)"
+        } else {
+            body = cleanHotSnippet(b.texts.joined(separator: " "), limit: 240)
+        }
+        return String(
+            format: "[unmarked-asr] %@-%@ (%.1fs, %.0fs earlier, %@[%.2f..%.2f]): %@",
+            formatLocalTime(b.startTs),
+            formatLocalTime(b.endTs),
+            dur,
+            gap,
+            badgePart,
+            b.startTs,
+            b.endTs,
+            body
+        )
+    }
+}
+
 func emitWaitNextEntries(_ entries: [InboxEntry], config: Config) {
+    let inboxEntries = loadAllInboxEntries(inboxPath: config.inboxPath)
+    let metaEntries = loadAllInboxEntries(inboxPath: clipsMetaPath(outputDir: config.outputDir))
+
     for entry in entries {
         print(entry.path)
         guard !config.pathsOnly else { continue }
@@ -1003,7 +2118,7 @@ func emitWaitNextEntries(_ entries: [InboxEntry], config: Config) {
             group.leave()
         }
 
-        _ = group.wait(timeout: .now() + 2.8)
+        _ = group.wait(timeout: .now() + 3.5)
 
         for line in activityLines {
             print(line)
@@ -1013,6 +2128,15 @@ func emitWaitNextEntries(_ entries: [InboxEntry], config: Config) {
         }
         if let txt = asrText {
             print("[asr] \(txt)")
+        }
+        let priorLines = findUnmarkedPriorSpeechLines(
+            entryStartTs: startTs,
+            config: config,
+            inboxEntries: inboxEntries,
+            metaEntries: metaEntries
+        )
+        for pLine in priorLines {
+            print(pLine)
         }
     }
     fflush(stdout)
@@ -1093,21 +2217,73 @@ struct RingChunk {
     var endTs: Double { startTs + Double(sampleCount) / kSampleRate }
 }
 
-func listRingChunks(ringDir: String) -> [RingChunk] {
-    let fm = FileManager.default
-    guard let items = try? fm.contentsOfDirectory(atPath: ringDir) else { return [] }
-    var chunks: [RingChunk] = []
-    for name in items where name.hasSuffix(".pcm") {
+func fastFileSize(at path: String) -> UInt64 {
+    var st = stat()
+    guard stat(path, &st) == 0 else { return 0 }
+    return st.st_size > 0 ? UInt64(st.st_size) : 0
+}
+
+func listRingChunks(ringDir: String, minStartTs: Double? = nil) -> [RingChunk] {
+    guard let dir = opendir(ringDir) else { return [] }
+    defer { closedir(dir) }
+
+    var rawItems: [(ms: Int64, name: String)] = []
+    while let entry = readdir(dir) {
+        let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                String(cString: $0)
+            }
+        }
+        guard name.hasSuffix(".pcm") else { continue }
         let stem = String(name.dropLast(4))
         guard let ms = Int64(stem) else { continue }
-        let url = URL(fileURLWithPath: ringDir).appendingPathComponent(name)
-        let bytes = Int(currentFileSize(at: url.path))
+        if let minTs = minStartTs, Double(ms) / 1000.0 < minTs {
+            continue
+        }
+        rawItems.append((ms: ms, name: name))
+    }
+    rawItems.sort { $0.ms < $1.ms }
+
+    var chunks: [RingChunk] = []
+    chunks.reserveCapacity(rawItems.count)
+    for item in rawItems {
+        let fullPath = ringDir + "/" + item.name
+        let bytes = Int(fastFileSize(at: fullPath))
         let samples = bytes / 2
         if samples > 0 {
-            chunks.append(RingChunk(url: url, startTs: Double(ms) / 1000.0, sampleCount: samples))
+            chunks.append(RingChunk(url: URL(fileURLWithPath: fullPath), startTs: Double(item.ms) / 1000.0, sampleCount: samples))
         }
     }
-    return chunks.sorted { $0.startTs < $1.startTs }
+    return chunks
+}
+
+func ringBoundsFast(ringDir: String) -> (oldest: Double, newest: Double)? {
+    guard let dir = opendir(ringDir) else { return nil }
+    defer { closedir(dir) }
+    var minMs: Int64? = nil
+    var maxMs: Int64? = nil
+    var maxName: String? = nil
+
+    while let entry = readdir(dir) {
+        let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                String(cString: $0)
+            }
+        }
+        guard name.hasSuffix(".pcm") else { continue }
+        let stem = String(name.dropLast(4))
+        guard let ms = Int64(stem) else { continue }
+        if minMs == nil || ms < minMs! { minMs = ms }
+        if maxMs == nil || ms > maxMs! {
+            maxMs = ms
+            maxName = name
+        }
+    }
+    guard let oldestMs = minMs, let newestMs = maxMs, let newestName = maxName else { return nil }
+    let bytes = Int(fastFileSize(at: ringDir + "/" + newestName))
+    let samples = bytes / 2
+    guard samples > 0 else { return nil }
+    return (Double(oldestMs) / 1000.0, Double(newestMs) / 1000.0 + Double(samples) / kSampleRate)
 }
 
 func readRingSamples(ringDir: String, fromTs: Double, toTs: Double) -> [Int16] {
@@ -1116,7 +2292,7 @@ func readRingSamples(ringDir: String, fromTs: Double, toTs: Double) -> [Int16] {
     guard totalSamples > 0 else { return [] }
 
     var output = [Int16](repeating: 0, count: totalSamples)
-    let chunks = listRingChunks(ringDir: ringDir)
+    let chunks = listRingChunks(ringDir: ringDir, minStartTs: fromTs - kChunkSeconds - 2.0)
 
     for chunk in chunks {
         if chunk.endTs <= fromTs || chunk.startTs >= toTs { continue }
@@ -1476,6 +2652,22 @@ func runTimeline(config: Config) {
     if let c = current { spans.append(c) }
 
     let inbox = loadAllInboxEntries(inboxPath: config.inboxPath)
+    var transcripts: [TranscriptEntry] = []
+    if config.audioSource == .mic {
+        if readAsrDaemonPid() != nil {
+            _ = queryWarmAsrSocket(
+                payload: [
+                    "op": "flush_range",
+                    "start_ts": max(windowStart, windowEnd - 25.0),
+                    "end_ts": windowEnd,
+                    "source": "mic",
+                    "only_active": true,
+                ],
+                timeoutSeconds: 0.45
+            )
+        }
+        transcripts = loadTranscriptEntries(path: config.transcriptsPath, source: "mic", minEndTs: windowStart - 0.5)
+    }
     let bufferDuration = windowEnd - oldestStart
     let srcTag = config.audioSource == .mic ? "" : " [\(config.audioSource.rawValue)]"
 
@@ -1494,6 +2686,7 @@ func runTimeline(config: Config) {
         return
     }
 
+    let ctxCfg = loadAudioContextConfig()
     for (idx, sp) in spans.enumerated() {
         let sTs = windowStart + Double(sp.startFrame) * 0.1
         let eTs = windowStart + Double(sp.endFrame + 1) * 0.1
@@ -1513,10 +2706,25 @@ func runTimeline(config: Config) {
             }
         }
 
+        let matched = transcripts.isEmpty ? [] : transcripts.filter { seg in
+            min(seg.endTs, eTs) - max(seg.startTs, sTs) >= 0.2
+        }
+        var spanApp = ""
+        var spanBadges: [String] = []
+        for seg in matched {
+            if spanApp.isEmpty && !seg.app.isEmpty { spanApp = seg.app }
+            let eval = evaluateContextRules(snapshot: seg.contextSnapshot, config: ctxCfg)
+            for b in eval.badges where !spanBadges.contains(b) {
+                spanBadges.append(b)
+            }
+        }
+        let ctxSuffixStr = formatContextBadges(app: spanApp, badges: spanBadges)
+        let ctxSuffix = ctxSuffixStr.isEmpty ? "" : "  \(ctxSuffixStr)"
+
         let sliceRMS = Array(rms[sp.startFrame...min(sp.endFrame, rms.count - 1)])
         let wave = asciiWaveform(rmsFrames: sliceRMS, width: 20).padding(toLength: 20, withPad: " ", startingAt: 0)
         print(String(
-            format: "  #%d  %@ - %@  (%4.1fs)  [%.2f..%.2f]  %@  %@",
+            format: "  #%d  %@ - %@  (%4.1fs)  [%.2f..%.2f]  %@  %@%@",
             idx + 1,
             formatLocalTime(sTs),
             formatLocalTime(eTs),
@@ -1524,8 +2732,16 @@ func runTimeline(config: Config) {
             sTs,
             eTs,
             wave,
-            status
+            status,
+            ctxSuffix
         ))
+
+        if !matched.isEmpty {
+            let joined = cleanHotSnippet(matched.map { $0.text }.joined(separator: " "), limit: 360)
+            if !joined.isEmpty {
+                print("      [asr] \(joined)")
+            }
+        }
     }
 }
 
@@ -1798,6 +3014,71 @@ func runThumbnail(config: Config) {
     if usable.isEmpty {
         print("Audio thumbnails: \(formatLocalTime(windowStart)) -> \(formatLocalTime(windowEnd)) (backend: \(backend.rawValue), no speech detected)")
         return
+    }
+
+    // Fast path: reuse warm resident ASR daemon when active and backend matches
+    if config.asrBackend != .apple,
+       let ping = queryWarmAsrSocket(payload: ["op": "ping"], timeoutSeconds: 0.35),
+       (ping["ok"] as? Bool) == true {
+        let daemonBackend = (ping["backend"] as? String ?? backend.rawValue)
+        if config.asrBackend == .auto || config.asrBackend.rawValue == daemonBackend {
+            var epTimes: [(Double, Double)] = []
+            var epTexts: [String] = []
+            var epEvents: [String] = []
+            var warmOK = true
+
+            for ep in usable {
+                let sTs = max(windowStart, windowStart + Double(ep.startFrame) * 0.1 - 0.35)
+                let eTs = min(windowEnd, windowStart + Double(ep.endFrame + 1) * 0.1 + 0.35)
+                epTimes.append((sTs, eTs))
+                if let resp = queryWarmAsrSocket(
+                    payload: [
+                        "op": "flush_range",
+                        "start_ts": sTs,
+                        "end_ts": eTs,
+                        "source": config.audioSource.rawValue,
+                    ],
+                    timeoutSeconds: 6.0
+                ), (resp["ok"] as? Bool) == true {
+                    epTexts.append((resp["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                    epEvents.append(resp["event"] as? String ?? "")
+                } else {
+                    warmOK = false
+                    break
+                }
+            }
+
+            if warmOK {
+                let inbox = loadAllInboxEntries(inboxPath: config.inboxPath)
+                let elapsed = Date().timeIntervalSince(t0)
+                let srcTag = config.audioSource == .mic ? "" : " [\(config.audioSource.rawValue)]"
+                print(String(
+                    format: "Audio thumbnails%@: %@ -> %@ (backend: %@-warm, %d episodes, %.2fs total)",
+                    srcTag, formatLocalTime(windowStart), formatLocalTime(windowEnd), daemonBackend, usable.count, elapsed
+                ))
+                for (idx, (sTs, eTs)) in epTimes.enumerated() {
+                    var status = "UNMARKED"
+                    for entry in inbox {
+                        let es = entry.startTs ?? (entry.ts - entry.duration)
+                        let ee = entry.endTs ?? entry.ts
+                        if min(eTs, ee) - max(sTs, es) > 0.4 {
+                            status = "COMMITTED"
+                            break
+                        }
+                    }
+                    let ev = epEvents[idx]
+                    let tagStr = (!ev.isEmpty && ev != "Speech" && ev != "Event_UNK") ? "[\(ev)] " : ""
+                    let preview = epTexts[idx].isEmpty ? "(non-speech / quiet)" : epTexts[idx]
+                    let paddedStatus = status.padding(toLength: 9, withPad: " ", startingAt: 0)
+                    print(String(
+                        format: "  #%d  %@ - %@ (%4.1fs) [%.1f..%.1f] %@ %@%@",
+                        idx + 1, formatLocalTime(sTs), formatLocalTime(eTs), eTs - sTs, sTs, eTs,
+                        paddedStatus, tagStr, preview
+                    ))
+                }
+                return
+            }
+        }
     }
 
     // Write temporary 16kHz WAV sub-chunks (<= 25s each so SenseVoice stays within optimal window)
@@ -2723,6 +4004,812 @@ func installHotkeyReloadSignal() {
     globalSigUsr1Source = src
 }
 
+// MARK: - Warm Resident Background ASR Daemon (--asr-daemon)
+
+final class WarmAsrDaemon {
+    let config: Config
+    let runtime: LocalSherpaRuntime
+    private var ctx: OpaquePointer?
+    private var sherpaVersion: String = "unknown"
+    private let asrQueue = DispatchQueue(label: "agy-ptt.asr", qos: .utility)
+
+    private var entries: [TranscriptEntry] = []
+    private var appendsSinceCompact: Int = 0
+    private var scanCursorTs: Double = 0
+    private var initialCoverageStartTs: Double = Date().timeIntervalSince1970
+    private var isAsleep: Bool = false
+
+    // Rolling 60s RMS history (100ms frames) for adaptive threshold & causal speaker-bleed suppression
+    private var micHistory: [Double] = []
+    private var sysHistory: [Double] = []
+    private var prevSysRMS: Double = 0.0
+    private var cachedBleedGain: Double = 0.0
+    private var cachedThreshold: Double = 0.0068
+    private var ticksSinceThresholdUpdate: Int = 99
+
+    // Streaming VAD utterance state
+    private struct ActiveUtterance {
+        var startTs: Double
+        var lastActiveTs: Double
+        var activeFrames: Int
+        var silentFrames: Int
+        var minDipTs: Double
+        var minDipRMS: Double
+        var context: WindowContextSnapshot
+        var lastContextSampleTs: Double
+    }
+    private var activeUtterance: ActiveUtterance? = nil
+    private let contextCollector = WindowContextCollector()
+
+    private var scanTimer: DispatchSourceTimer?
+    private var listenFd: Int32 = -1
+    private var socketSource: DispatchSourceRead?
+    private var sigTermSource: DispatchSourceSignal?
+    private var sigIntSource: DispatchSourceSignal?
+    private var observers: [NSObjectProtocol] = []
+
+    init(config: Config, runtime: LocalSherpaRuntime) {
+        self.config = config
+        self.runtime = runtime
+        let dir = (config.transcriptsPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    }
+
+    func start() throws {
+        let t0 = Date()
+        let backendCode: Int32 = (runtime.backend == .sensevoice) ? 1 : 2
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let handle = agy_sherpa_create(
+            runtime.libDir,
+            backendCode,
+            runtime.modelPath,
+            runtime.tokensPath,
+            3,
+            &errBuf,
+            Int32(errBuf.count)
+        )
+        guard let handle else {
+            let errMsg = String(cString: errBuf)
+            throw NSError(domain: "agy-ptt-asr", code: 1, userInfo: [NSLocalizedDescriptionKey: errMsg])
+        }
+        ctx = handle
+        if let vPtr = agy_sherpa_version(handle) {
+            sherpaVersion = String(cString: vPtr)
+        }
+
+        let loadElapsed = Date().timeIntervalSince(t0)
+        contextCollector.updateFrontmost(app: NSWorkspace.shared.frontmostApplication)
+        loadExistingTranscripts()
+        initializeCursorFromRing()
+        try startSocketServer()
+        installObserversAndSignals()
+        startScanTimer()
+
+        print(String(
+            format: "🔥 agy-ptt warm ASR ready (backend: %@, sherpa %@, loaded in %.2fs, %d cached segments)",
+            runtime.backend.rawValue,
+            sherpaVersion,
+            loadElapsed,
+            entries.count
+        ))
+        print("   Socket:      \(asrSocketPath())")
+        print("   Transcripts: \(config.transcriptsPath)")
+        fflush(stdout)
+
+        // Kick off an immediate backfill scan of recent ring audio
+        asrQueue.async { [weak self] in
+            self?.scanNewRingAudio(forceFlushUpTo: nil)
+        }
+    }
+
+    private func loadExistingTranscripts() {
+        let now = Date().timeIntervalSince1970
+        let loaded = loadTranscriptEntries(path: config.transcriptsPath, source: "mic", minEndTs: now - 1800.0)
+        entries = loaded.count > 500 ? Array(loaded.suffix(500)) : loaded
+        if FileManager.default.fileExists(atPath: config.transcriptsPath) {
+            excludeFromBackup(path: config.transcriptsPath)
+        }
+    }
+
+    private func initializeCursorFromRing() {
+        let chunks = listRingChunks(ringDir: config.ringDir)
+        guard let first = chunks.first, let last = chunks.last else {
+            let now = Date().timeIntervalSince1970
+            scanCursorTs = now
+            initialCoverageStartTs = entries.first?.startTs ?? now
+            return
+        }
+        let oldest = first.startTs
+        let newest = last.endTs
+        if let lastCached = entries.last, lastCached.endTs >= oldest {
+            scanCursorTs = max(oldest, min(newest, lastCached.endTs))
+            initialCoverageStartTs = min(entries.first?.startTs ?? scanCursorTs, scanCursorTs)
+        } else {
+            scanCursorTs = max(oldest, newest - 120.0)
+            initialCoverageStartTs = scanCursorTs
+        }
+    }
+
+    private func startSocketServer() throws {
+        let path = asrSocketPath()
+        _ = unlink(path)
+        guard var addr = makeUnixSockAddr(path: path) else {
+            throw NSError(domain: "agy-ptt-asr", code: 2, userInfo: [NSLocalizedDescriptionKey: "Socket path too long: \(path)"])
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "agy-ptt-asr", code: 3, userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            close(fd)
+            throw NSError(domain: "agy-ptt-asr", code: 4, userInfo: [NSLocalizedDescriptionKey: "bind(\(path)) failed (errno \(errno))"])
+        }
+        _ = chmod(path, 0o600)
+        guard listen(fd, 8) == 0 else {
+            close(fd)
+            _ = unlink(path)
+            throw NSError(domain: "agy-ptt-asr", code: 5, userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        listenFd = fd
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: asrQueue)
+        src.setEventHandler { [weak self] in
+            self?.acceptPendingClients()
+        }
+        src.setCancelHandler {
+            close(fd)
+        }
+        src.resume()
+        socketSource = src
+    }
+
+    private func installObserversAndSignals() {
+        signal(SIGPIPE, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: asrQueue)
+        termSrc.setEventHandler { [weak self] in self?.shutdownAndExit() }
+        termSrc.resume()
+        sigTermSource = termSrc
+
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: asrQueue)
+        intSrc.setEventHandler { [weak self] in self?.shutdownAndExit() }
+        intSrc.resume()
+        sigIntSource = intSrc
+
+        let sleepObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.asrQueue.async {
+                self?.isAsleep = true
+                self?.activeUtterance = nil
+            }
+        }
+        observers.append(sleepObs)
+
+        let wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.asrQueue.async {
+                self?.isAsleep = false
+            }
+        }
+        observers.append(wakeObs)
+
+        let appActObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.contextCollector.updateFrontmost(app: app ?? NSWorkspace.shared.frontmostApplication)
+        }
+        observers.append(appActObs)
+    }
+
+    private func shutdownAndExit() {
+        scanTimer?.cancel()
+        scanTimer = nil
+        socketSource?.cancel()
+        socketSource = nil
+        _ = unlink(asrSocketPath())
+        if let pid = readAsrDaemonPid(), pid == getpid() {
+            try? FileManager.default.removeItem(atPath: kAsrDaemonPidPath)
+        }
+        if let h = ctx {
+            agy_sherpa_destroy(h)
+            ctx = nil
+        }
+        exit(0)
+    }
+
+    private func startScanTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: asrQueue)
+        timer.schedule(deadline: .now() + .milliseconds(1000), repeating: .milliseconds(1000), leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.scanNewRingAudio(forceFlushUpTo: nil)
+        }
+        timer.resume()
+        scanTimer = timer
+    }
+
+    private func decodeSamplesWarm(_ samples: [Int16]) -> AsrResult {
+        guard let h = ctx, samples.count >= Int(0.15 * kSampleRate) else {
+            return AsrResult(text: "")
+        }
+        let maxChunkSamples = Int(22.0 * kSampleRate)
+        var texts: [String] = []
+        var detectedLang = ""
+        var detectedEvent = ""
+
+        var offset = 0
+        while offset < samples.count {
+            let hi = min(samples.count, offset + maxChunkSamples)
+            let sliceCount = hi - offset
+            if sliceCount < Int(0.20 * kSampleRate) && !texts.isEmpty { break }
+
+            var res = AgySherpaDecodeResult()
+            let rc: Int32 = samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return -1 }
+                return agy_sherpa_decode_int16(h, base.advanced(by: offset), Int32(sliceCount), Int32(kSampleRate), &res)
+            }
+            if rc == 0 {
+                let rawText = res.text.map { String(cString: $0) } ?? ""
+                let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { texts.append(cleaned) }
+                if detectedLang.isEmpty, let lp = res.lang {
+                    detectedLang = cleanSherpaTag(String(cString: lp))
+                }
+                if let ep = res.event {
+                    let ev = cleanSherpaTag(String(cString: ep))
+                    if !ev.isEmpty && ev != "Event_UNK" {
+                        if detectedEvent.isEmpty || detectedEvent == "Speech" {
+                            detectedEvent = ev
+                        }
+                    }
+                }
+            }
+            agy_sherpa_free_result(&res)
+            offset = hi
+        }
+        return AsrResult(text: texts.joined(separator: " "), lang: detectedLang, event: detectedEvent)
+    }
+
+    private func sampleContextForTimestamp(_ ts: Double) -> WindowContextSnapshot {
+        if abs(Date().timeIntervalSince1970 - ts) <= 6.0 {
+            return contextCollector.captureSnapshot()
+        }
+        return lookupHistoricalFrontmostContext(fromTs: ts - 1.0, toTs: ts + 1.0)
+    }
+
+    private func appendTranscript(
+        startTs: Double,
+        endTs: Double,
+        result: AsrResult,
+        context: WindowContextSnapshot = .empty,
+        tags: [String] = []
+    ) {
+        let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, endTs > startTs else { return }
+
+        // Avoid duplicate overlapping segments (>= 80% already covered)
+        let dur = endTs - startTs
+        for existing in entries.suffix(30) {
+            let ov = min(existing.endTs, endTs) - max(existing.startTs, startTs)
+            if ov >= dur * 0.80 { return }
+        }
+
+        let entry = TranscriptEntry(
+            ts: Date().timeIntervalSince1970,
+            startTs: startTs,
+            endTs: endTs,
+            duration: dur,
+            source: "mic",
+            backend: runtime.backend.rawValue,
+            lang: result.lang,
+            event: result.event.isEmpty ? "Speech" : result.event,
+            text: cleaned,
+            app: context.app,
+            bundleId: context.bundleId,
+            window: context.window,
+            overlays: context.overlays,
+            tags: tags
+        )
+        entries.append(entry)
+        entries.sort { $0.startTs < $1.startTs }
+
+        guard let line = serializeTranscriptEntry(entry),
+              let data = (line + "\n").data(using: .utf8) else { return }
+
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: config.transcriptsPath) {
+            fm.createFile(atPath: config.transcriptsPath, contents: Data())
+            excludeFromBackup(path: config.transcriptsPath)
+        }
+        if let fh = FileHandle(forWritingAtPath: config.transcriptsPath) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        }
+
+        appendsSinceCompact += 1
+        if appendsSinceCompact >= 50 && entries.count > 600 {
+            compactTranscripts()
+        }
+    }
+
+    private func compactTranscripts() {
+        appendsSinceCompact = 0
+        let cutoff = Date().timeIntervalSince1970 - 1800.0
+        var kept = entries.filter { $0.endTs >= cutoff }
+        if kept.count > 500 {
+            kept = Array(kept.suffix(500))
+        }
+        entries = kept
+        var out = ""
+        out.reserveCapacity(kept.count * 128)
+        for e in kept {
+            if let line = serializeTranscriptEntry(e) {
+                out.append(line)
+                out.append("\n")
+            }
+        }
+        try? out.write(toFile: config.transcriptsPath, atomically: true, encoding: .utf8)
+        excludeFromBackup(path: config.transcriptsPath)
+    }
+
+    private func finalizeUtterance(startTs: Double, endTs: Double, context: WindowContextSnapshot) {
+        guard endTs - startTs >= 0.25 else { return }
+        let ctxCfg = loadAudioContextConfig()
+        let eval = evaluateContextRules(snapshot: context, config: ctxCfg)
+        if eval.policy == .drop { return }
+        let samples = readRingSamples(ringDir: config.ringDir, fromTs: startTs, toTs: endTs)
+        guard !samples.isEmpty else { return }
+        let res = decodeSamplesWarm(samples)
+        appendTranscript(startTs: startTs, endTs: endTs, result: res, context: context, tags: eval.tags)
+    }
+
+    private func currentBleedGainAndThreshold() -> (bleedGain: Double, threshold: Double) {
+        ticksSinceThresholdUpdate += 1
+        if ticksSinceThresholdUpdate < 5 && !micHistory.isEmpty {
+            return (cachedBleedGain, cachedThreshold)
+        }
+        ticksSinceThresholdUpdate = 0
+
+        let count = min(micHistory.count, sysHistory.count)
+        guard count > 0 else { return (0.0, 0.0068) }
+
+        var ratios: [Double] = []
+        var bleedGain = 0.0
+        for i in 0..<count {
+            let prev = i > 0 ? sysHistory[i - 1] * 0.85 : 0.0
+            let env = max(sysHistory[i], prev)
+            if env > 0.015 && micHistory[i] > 0.002 {
+                ratios.append(micHistory[i] / env)
+            }
+        }
+        if ratios.count >= 5 {
+            ratios.sort()
+            let p50 = ratios[ratios.count / 2]
+            let p85 = ratios[Int(Double(ratios.count - 1) * 0.85)]
+            bleedGain = min(max(max(p50 * 1.45, p85 * 1.15), 0.05), 2.0)
+        }
+
+        let baseThresh: Double
+        if bleedGain > 0 {
+            var eff = [Double](repeating: 0.0, count: count)
+            for i in 0..<count {
+                let prev = i > 0 ? sysHistory[i - 1] * 0.85 : 0.0
+                let env = max(sysHistory[i], prev)
+                eff[i] = max(0.0, micHistory[i] - bleedGain * env)
+            }
+            baseThresh = adaptiveSpeechThreshold(rmsFrames: eff)
+        } else {
+            baseThresh = adaptiveSpeechThreshold(rmsFrames: micHistory)
+        }
+        // Use a slightly firmer floor (~-43.4 dBFS) for continuous background VAD so
+        // ambient room hum / keyboard clicks do not trigger false SenseVoice decodes;
+        // explicit hotkey commits still fall back to direct decode if whisper-quiet.
+        cachedBleedGain = bleedGain
+        cachedThreshold = max(baseThresh * 1.35, 0.0068)
+        return (cachedBleedGain, cachedThreshold)
+    }
+
+    private func scanNewRingAudio(forceFlushUpTo: Double?) {
+        if forceFlushUpTo == nil {
+            if isAsleep || FileManager.default.fileExists(atPath: "/tmp/agy-screen-paused") {
+                return
+            }
+        }
+
+        guard let (oldest, newest) = ringBoundsFast(ringDir: config.ringDir) else { return }
+
+        if scanCursorTs < oldest {
+            scanCursorTs = oldest
+            activeUtterance = nil
+        }
+
+        // Process newly written audio in 100ms-aligned batches (max 15s per batch)
+        while newest - scanCursorTs >= 0.10 {
+            let avail = newest - scanCursorTs
+            let batchDur = min(15.0, floor(avail * 10.0) / 10.0)
+            guard batchDur >= 0.10 else { break }
+
+            let batchStart = scanCursorTs
+            let batchEnd = batchStart + batchDur
+            let micSamples = readRingSamples(ringDir: config.ringDir, fromTs: batchStart, toTs: batchEnd)
+            let sysSamples = readRingSamples(ringDir: config.systemRingDir, fromTs: batchStart, toTs: batchEnd)
+
+            let micRMS = computeFrameRMS(samples: micSamples)
+            let rawSysRMS = sysSamples.isEmpty ? [] : computeFrameRMS(samples: sysSamples)
+            let frameCount = micRMS.count
+
+            for i in 0..<frameCount {
+                let m = micRMS[i]
+                let s = i < rawSysRMS.count ? rawSysRMS[i] : 0.0
+                micHistory.append(m)
+                sysHistory.append(s)
+            }
+            if micHistory.count > 600 {
+                micHistory.removeFirst(micHistory.count - 600)
+                sysHistory.removeFirst(sysHistory.count - 600)
+            }
+
+            let (bleedGain, threshold) = currentBleedGainAndThreshold()
+
+            for i in 0..<frameCount {
+                let frameTs = batchStart + Double(i) * 0.1
+                let m = micRMS[i]
+                let s = i < rawSysRMS.count ? rawSysRMS[i] : 0.0
+                let causalSys = max(s, prevSysRMS * 0.85)
+                prevSysRMS = s
+                let eff = bleedGain > 0 ? max(0.0, m - bleedGain * causalSys) : m
+                let isActive = eff >= threshold
+
+                if isActive {
+                    let nowWall = Date().timeIntervalSince1970
+                    if var utt = activeUtterance {
+                        utt.lastActiveTs = frameTs + 0.10
+                        utt.activeFrames += 1
+                        utt.silentFrames = 0
+                        if nowWall - frameTs <= 6.0 && nowWall - utt.lastContextSampleTs >= 1.5 {
+                            utt.context.merge(from: contextCollector.captureSnapshot())
+                            utt.lastContextSampleTs = nowWall
+                        }
+                        let curDur = utt.lastActiveTs - utt.startTs
+                        if curDur >= 16.0 && eff < utt.minDipRMS {
+                            utt.minDipRMS = eff
+                            utt.minDipTs = frameTs
+                        }
+                        if curDur >= 22.0 {
+                            let splitTs = (utt.minDipTs > utt.startTs + 10.0) ? utt.minDipTs : (frameTs + 0.10)
+                            finalizeUtterance(startTs: utt.startTs, endTs: min(newest, splitTs), context: utt.context)
+                            let nextCtx = sampleContextForTimestamp(frameTs)
+                            activeUtterance = ActiveUtterance(
+                                startTs: splitTs,
+                                lastActiveTs: frameTs + 0.10,
+                                activeFrames: 1,
+                                silentFrames: 0,
+                                minDipTs: splitTs,
+                                minDipRMS: Double.greatestFiniteMagnitude,
+                                context: nextCtx,
+                                lastContextSampleTs: nowWall
+                            )
+                        } else {
+                            activeUtterance = utt
+                        }
+                    } else {
+                        let preStart = max(oldest, frameTs - 0.30)
+                        let initCtx = sampleContextForTimestamp(frameTs)
+                        activeUtterance = ActiveUtterance(
+                            startTs: preStart,
+                            lastActiveTs: frameTs + 0.10,
+                            activeFrames: 1,
+                            silentFrames: 0,
+                            minDipTs: preStart,
+                            minDipRMS: Double.greatestFiniteMagnitude,
+                            context: initCtx,
+                            lastContextSampleTs: nowWall
+                        )
+                    }
+                } else if var utt = activeUtterance {
+                    utt.silentFrames += 1
+                    let curDur = (frameTs + 0.10) - utt.startTs
+                    if curDur >= 16.0 && eff < utt.minDipRMS {
+                        utt.minDipRMS = eff
+                        utt.minDipTs = frameTs
+                    }
+                    if utt.silentFrames >= 8 {
+                        if utt.activeFrames >= 4 {
+                            finalizeUtterance(startTs: utt.startTs, endTs: min(newest, utt.lastActiveTs + 0.25), context: utt.context)
+                        }
+                        activeUtterance = nil
+                    } else if curDur >= 18.0 && utt.silentFrames >= 2 {
+                        if utt.activeFrames >= 4 {
+                            finalizeUtterance(startTs: utt.startTs, endTs: min(newest, frameTs + 0.10), context: utt.context)
+                        }
+                        activeUtterance = nil
+                    } else {
+                        activeUtterance = utt
+                    }
+                }
+            }
+
+            scanCursorTs = batchEnd
+        }
+
+        if let flushEnd = forceFlushUpTo, let utt = activeUtterance {
+            if utt.activeFrames >= 2 {
+                let endBound = min(newest, max(utt.lastActiveTs + 0.20, min(flushEnd, newest)))
+                finalizeUtterance(startTs: utt.startTs, endTs: endBound, context: utt.context)
+            }
+            activeUtterance = nil
+            scanCursorTs = max(scanCursorTs, min(newest, flushEnd))
+        }
+    }
+
+    private func overlappingMicEntries(startTs: Double, endTs: Double) -> [TranscriptEntry] {
+        entries.filter { seg in
+            let ov = min(seg.endTs, endTs) - max(seg.startTs, startTs)
+            let minNeed = min(0.25, max(0.10, (seg.endTs - seg.startTs) * 0.35))
+            return ov >= minNeed
+        }
+    }
+
+    private func hasNonTrivialSignal(_ samples: [Int16]) -> Bool {
+        guard !samples.isEmpty else { return false }
+        var peak: Int32 = 0
+        let step = max(1, samples.count / 4000)
+        var i = 0
+        while i < samples.count {
+            let v = abs(Int32(samples[i]))
+            if v > peak { peak = v }
+            if peak >= 80 { return true }
+            i += step
+        }
+        return peak >= 80
+    }
+
+    private func handleFlushRange(req: [String: Any]) -> [String: Any] {
+        guard let startTs = req["start_ts"] as? Double,
+              let endTs = req["end_ts"] as? Double,
+              endTs > startTs else {
+            return ["ok": false, "error": "invalid start_ts/end_ts"]
+        }
+        let source = (req["source"] as? String ?? "mic").lowercased()
+        let onlyActive = (req["only_active"] as? Bool) ?? false
+        let audioPath = req["audio_path"] as? String
+
+        if source == "mic" {
+            scanNewRingAudio(forceFlushUpTo: endTs)
+            if onlyActive {
+                return ["ok": true]
+            }
+
+            var matched = overlappingMicEntries(startTs: startTs, endTs: endTs)
+
+            // Backfill prefix if clip began before daemon's startup coverage window
+            if startTs < initialCoverageStartTs - 0.5 {
+                let prefixEnd = min(endTs, initialCoverageStartTs)
+                let prefixCovered = matched.contains { $0.startTs <= startTs + 3.0 }
+                if !prefixCovered && prefixEnd - startTs >= 0.25 {
+                    let prefixSamples = readRingSamples(ringDir: config.ringDir, fromTs: startTs, toTs: prefixEnd)
+                    if hasNonTrivialSignal(prefixSamples) {
+                        let res = decodeSamplesWarm(prefixSamples)
+                        if !res.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let ctx = sampleContextForTimestamp((startTs + prefixEnd) / 2.0)
+                            let eval = evaluateContextRules(snapshot: ctx, config: loadAudioContextConfig())
+                            appendTranscript(startTs: startTs, endTs: prefixEnd, result: res, context: ctx, tags: eval.tags)
+                            matched = overlappingMicEntries(startTs: startTs, endTs: endTs)
+                        }
+                    }
+                    initialCoverageStartTs = min(initialCoverageStartTs, startTs)
+                }
+            }
+
+            // Fallback decode if no cached VAD segment overlapped (e.g. whisper, hold mode, or clip older than ring)
+            if matched.isEmpty {
+                var directSamples = readRingSamples(ringDir: config.ringDir, fromTs: startTs, toTs: endTs)
+                let ringCoversEnough = hasNonTrivialSignal(directSamples)
+                if !ringCoversEnough, let p = audioPath, !p.isEmpty {
+                    directSamples = readSamplesFromAudioFile(path: p)
+                }
+                if !directSamples.isEmpty {
+                    let res = decodeSamplesWarm(directSamples)
+                    let text = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        // Only cache into live rolling log if within last 30 min
+                        if endTs >= Date().timeIntervalSince1970 - 1800.0 {
+                            let ctx = sampleContextForTimestamp((startTs + endTs) / 2.0)
+                            let eval = evaluateContextRules(snapshot: ctx, config: loadAudioContextConfig())
+                            appendTranscript(startTs: startTs, endTs: endTs, result: res, context: ctx, tags: eval.tags)
+                        }
+                        return [
+                            "ok": true,
+                            "text": text,
+                            "lang": res.lang,
+                            "event": res.event,
+                            "source": "direct",
+                        ]
+                    }
+                }
+                return ["ok": true, "text": "", "event": ""]
+            }
+
+            let joined = matched.map { $0.text }.joined(separator: " ")
+            let ev = matched.first(where: { !$0.event.isEmpty && $0.event != "Speech" })?.event ?? "Speech"
+            return [
+                "ok": true,
+                "text": joined,
+                "event": ev,
+                "segments": matched.count,
+            ]
+        }
+
+        // Non-mic sources ("system" or "mix"): warm decode without polluting mic transcripts.jsonl
+        var tmpCfg = config
+        tmpCfg.audioSource = AudioSource(rawValue: source) ?? .system
+        let samples = readSourceSamples(config: tmpCfg, fromTs: startTs, toTs: endTs)
+        guard !samples.isEmpty else {
+            return ["ok": true, "text": "", "event": ""]
+        }
+        let res = decodeSamplesWarm(samples)
+        return [
+            "ok": true,
+            "text": res.text.trimmingCharacters(in: .whitespacesAndNewlines),
+            "lang": res.lang,
+            "event": res.event,
+        ]
+    }
+
+    private func acceptPendingClients() {
+        while true {
+            var addr = sockaddr_un()
+            var len = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let clientFd = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    accept(listenFd, saPtr, &len)
+                }
+            }
+            if clientFd < 0 {
+                break
+            }
+            handleClient(fd: clientFd)
+        }
+    }
+
+    private func handleClient(fd: Int32) {
+        defer { close(fd) }
+        // Make accepted client blocking with short timeout so a broken client cannot stall asrQueue
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
+        setSocketTimeouts(fd: fd, seconds: 1.0)
+
+        var reqData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while reqData.count < 65_536 {
+            let n = read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            reqData.append(buf, count: n)
+            if buf[0..<n].contains(UInt8(ascii: "\n")) { break }
+        }
+        if let nl = reqData.firstIndex(of: UInt8(ascii: "\n")) {
+            reqData = reqData.prefix(nl)
+        }
+
+        let respObj: [String: Any]
+        if let req = (try? JSONSerialization.jsonObject(with: reqData)) as? [String: Any],
+           let op = req["op"] as? String {
+            switch op {
+            case "ping":
+                respObj = [
+                    "ok": true,
+                    "pid": Int(getpid()),
+                    "backend": runtime.backend.rawValue,
+                    "version": sherpaVersion,
+                    "segments": entries.count,
+                ]
+            case "flush_range":
+                respObj = handleFlushRange(req: req)
+            default:
+                respObj = ["ok": false, "error": "unknown op: \(op)"]
+            }
+        } else {
+            respObj = ["ok": false, "error": "invalid json request"]
+        }
+
+        guard var outData = try? JSONSerialization.data(withJSONObject: respObj, options: []) else { return }
+        outData.append(UInt8(ascii: "\n"))
+        var written = 0
+        outData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while written < outData.count {
+                let n = write(fd, base.advanced(by: written), outData.count - written)
+                if n <= 0 { break }
+                written += n
+            }
+        }
+    }
+}
+
+var globalAsrDaemon: WarmAsrDaemon?
+var globalSpawnedAsrProc: Process?
+
+func runAsrDaemon(config: Config) {
+    guard let runtime = resolveLocalSherpaRuntime(preferred: config.asrBackend, customModelDir: config.asrModelDir) else {
+        fputs("❌ Local sherpa-onnx C library/model not found. Run scripts/install-asr.sh sensevoice\n", stderr)
+        exit(1)
+    }
+    if let oldPid = readAsrDaemonPid(), oldPid != getpid() {
+        kill(oldPid, SIGTERM)
+        usleep(150_000)
+    }
+    writeAsrDaemonPid()
+
+    let daemon = WarmAsrDaemon(config: config, runtime: runtime)
+    do {
+        try daemon.start()
+    } catch {
+        fputs("❌ Failed to start warm ASR daemon: \(error.localizedDescription)\n", stderr)
+        try? FileManager.default.removeItem(atPath: kAsrDaemonPidPath)
+        exit(1)
+    }
+    globalAsrDaemon = daemon
+    CFRunLoopRun()
+}
+
+func spawnStandaloneAsrDaemonIfNeeded(config: Config) {
+    guard !config.noSpawnAsr,
+          isWarmAsrEnabledInConfig(),
+          readAsrDaemonPid() == nil,
+          resolveLocalSherpaRuntime() != nil else {
+        return
+    }
+    let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    guard FileManager.default.isExecutableFile(atPath: selfPath) else { return }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: selfPath)
+    proc.arguments = [
+        "--asr-daemon",
+        "--ring-dir", config.ringDir,
+        "--system-ring-dir", config.systemRingDir,
+        "--inbox", config.inboxPath,
+        "--transcripts", config.transcriptsPath,
+    ]
+    let logDir = FileManager.default.homeDirectoryForCurrentUser.path + "/.local/share/agy-sense/logs"
+    try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+    let logPath = logDir + "/agy-asr.log"
+    if !FileManager.default.fileExists(atPath: logPath) {
+        FileManager.default.createFile(atPath: logPath, contents: Data())
+    }
+    if let fh = FileHandle(forWritingAtPath: logPath) {
+        _ = try? fh.seekToEnd()
+        proc.standardOutput = fh
+        proc.standardError = fh
+    }
+    do {
+        try proc.run()
+        globalSpawnedAsrProc = proc
+    } catch {
+        fputs("⚠️  Could not auto-spawn warm ASR daemon: \(error.localizedDescription)\n", stderr)
+    }
+}
+
 func runRingMode(config: Config) {
     ensureMicPermission()
     if let oldPid = readDaemonPid(), oldPid != getpid() {
@@ -2730,6 +4817,7 @@ func runRingMode(config: Config) {
         usleep(150_000)
     }
     writeDaemonPid()
+    spawnStandaloneAsrDaemonIfNeeded(config: config)
     let daemon = RingRecorderDaemon(config: config)
     do {
         try daemon.startEngine()
@@ -2844,15 +4932,38 @@ case .stopSession:
     }
     print("Stopped PTT session \(config.sessionId)")
 case .stopDaemon:
+    var stoppedAny = false
     if let pid = readDaemonPid() {
         kill(pid, SIGTERM)
         try? FileManager.default.removeItem(atPath: kDaemonPidPath)
         print("Stopped daemon (pid \(pid))")
-    } else {
+        stoppedAny = true
+    }
+    if let asrPid = readAsrDaemonPid() {
+        kill(asrPid, SIGTERM)
+        try? FileManager.default.removeItem(atPath: kAsrDaemonPidPath)
+        print("Stopped warm ASR daemon (pid \(asrPid))")
+        stoppedAny = true
+    }
+    if !stoppedAny {
         print("No agy-ptt daemon running")
     }
 case .status:
     let pidText = readDaemonPid().map { "running (pid \($0))" } ?? "stopped"
+    let warmAsrText: String
+    if let ping = queryWarmAsrSocket(payload: ["op": "ping"], timeoutSeconds: 0.4),
+       (ping["ok"] as? Bool) == true {
+        let apid = ping["pid"] as? Int ?? Int(readAsrDaemonPid() ?? 0)
+        let backend = ping["backend"] as? String ?? "sherpa"
+        let segs = ping["segments"] as? Int ?? 0
+        warmAsrText = "running (pid \(apid), \(backend), \(segs) cached segments)"
+    } else if let apid = readAsrDaemonPid() {
+        warmAsrText = "starting (pid \(apid))"
+    } else if resolveLocalSherpaRuntime() != nil {
+        warmAsrText = "stopped (model installed)"
+    } else {
+        warmAsrText = "not installed (optional: scripts/install-asr.sh sensevoice)"
+    }
     let owner = readCurrentOwner() ?? "(none)"
     let chunks = listRingChunks(ringDir: config.ringDir)
     let ringSec = chunks.reduce(0.0) { $0 + Double($1.sampleCount) / kSampleRate }
@@ -2861,13 +4972,41 @@ case .status:
     let sysSec = sysChunks.reduce(0.0) { $0 + Double($1.sampleCount) / kSampleRate }
     let sysMB = Double(sysChunks.reduce(0) { $0 + $1.sampleCount * 2 }) / (1024.0 * 1024.0)
     let inboxCount = loadAllInboxEntries(inboxPath: config.inboxPath).count
+    let ctxCfg = loadAudioContextConfig()
     print("Daemon:       \(pidText)")
+    print("Warm ASR:     \(warmAsrText)")
+    print("Context:      \(ctxCfg.rules.count) rules (\(ctxCfg.customRuleCount) custom, defaults \(ctxCfg.includeDefaults ? "on" : "off"), unmarked gap <= \(Int(ctxCfg.unmarkedMaxGapSeconds))s)")
     print("Hotkey:       \(config.hotkey.label)")
     print("Active owner: \(owner)")
     print(String(format: "Mic ring:     %.0fs (%.1f MB, %d chunks)", ringSec, ringMB, chunks.count))
     print(String(format: "System ring:  %.0fs (%.1f MB, %d chunks)", sysSec, sysMB, sysChunks.count))
     print("Inbox clips:  \(inboxCount)")
     print("Data dir:     \(config.baseDir)")
+case .context:
+    let collector = WindowContextCollector()
+    collector.refreshFrontmostSyncOnMain()
+    let snap = collector.captureSnapshot()
+    let ctxCfg = loadAudioContextConfig()
+    let eval = evaluateContextRules(snapshot: snap, config: ctxCfg)
+    print("Frontmost:    \(snap.app.isEmpty ? "(unknown)" : snap.app) (\(snap.bundleId.isEmpty ? "-" : snap.bundleId))")
+    print("Window:       \(snap.window.isEmpty ? "(none)" : snap.window)")
+    if snap.overlays.isEmpty {
+        print("Overlays:     (none)")
+    } else {
+        print("Overlays:     \(snap.overlays.count) active")
+        for ov in snap.overlays {
+            let winDesc = ov.window.isEmpty ? "" : " — \"\(ov.window)\""
+            print("  • \(ov.app) (\(ov.bundleId.isEmpty ? "-" : ov.bundleId))\(winDesc)")
+        }
+    }
+    let badgeText = eval.badges.isEmpty ? "(none)" : eval.badges.map { "[context:\($0)]" }.joined(separator: " ")
+    print("Matched:      \(badgeText)")
+    print("Unmarked act: \(eval.policy.rawValue)")
+    print("Config:       \(agyConfigFilePath()) (\(ctxCfg.customRuleCount) custom + \(ctxCfg.rules.count - ctxCfg.customRuleCount) default rules; max gap \(Int(ctxCfg.unmarkedMaxGapSeconds))s, lookback \(Int(ctxCfg.unmarkedLookbackSeconds))s)")
+case .asrDaemon:
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    runAsrDaemon(config: config)
 case .timeline:
     runTimeline(config: config)
 case .thumbnail:

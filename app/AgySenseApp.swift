@@ -472,6 +472,7 @@ final class HotkeyRecorderHUD {
 final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var audioProc: Process?
+    private var asrProc: Process?
     private var screenProc: Process?
     private var audioEnabled = true
     private var screenEnabled = true
@@ -486,6 +487,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     private var statusHeaderItem: NSMenuItem!
     private var audioStatsItem: NSMenuItem!
     private var sysAudioStatsItem: NSMenuItem!
+    private var asrStatsItem: NSMenuItem!
     private var screenStatsItem: NSMenuItem!
     private var ownerItem: NSMenuItem!
     private var permSeparatorItem: NSMenuItem!
@@ -500,6 +502,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     private var launchAtLoginItem: NSMenuItem!
     private var toggleAudioItem: NSMenuItem!
     private var toggleSysAudioItem: NSMenuItem!
+    private var toggleAsrItem: NSMenuItem!
     private var toggleScreenItem: NSMenuItem!
     private var refreshTimer: Timer?
     private var sigUsr1Source: DispatchSourceSignal?
@@ -507,6 +510,19 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     private let kInvertGlowPath = "/tmp/agy-screen-glow-on-paused"
     private let kSystemAudioEnabledKey = "systemAudioEnabled"
     private let kSystemAudioOffPath = "/tmp/agy-system-audio-off"
+    private let kWarmAsrEnabledKey = "warmAsrEnabled"
+
+    private var warmAsrEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: kWarmAsrEnabledKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: kWarmAsrEnabledKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: kWarmAsrEnabledKey)
+        }
+    }
 
     private var systemAudioEnabled: Bool {
         get {
@@ -560,6 +576,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
 
         // Never auto-pop permission prompts at launch; user clicks the ⚠️ menu items when ready.
         startAudioDaemon()
+        startAsrDaemon()
         startScreenDaemon()
         installChildSyncSignal()
         updateUI()
@@ -573,6 +590,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         isQuitting = true
         hotkeyRecorder?.cancel()
         stopAudioDaemon()
+        stopAsrDaemon()
         stopScreenDaemon()
     }
 
@@ -605,6 +623,10 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         sysAudioStatsItem = NSMenuItem(title: "  SysAudio: initializing…", action: nil, keyEquivalent: "")
         sysAudioStatsItem.isEnabled = false
         menu.addItem(sysAudioStatsItem)
+
+        asrStatsItem = NSMenuItem(title: "  ASR:      initializing…", action: nil, keyEquivalent: "")
+        asrStatsItem.isEnabled = false
+        menu.addItem(asrStatsItem)
 
         screenStatsItem = NSMenuItem(title: "  Screen:   initializing…", action: nil, keyEquivalent: "")
         screenStatsItem.isEnabled = false
@@ -665,6 +687,10 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         toggleSysAudioItem = NSMenuItem(title: "System Audio Ring", action: #selector(onToggleSysAudio), keyEquivalent: "")
         toggleSysAudioItem.target = self
         menu.addItem(toggleSysAudioItem)
+
+        toggleAsrItem = NSMenuItem(title: "Background Warm ASR", action: #selector(onToggleAsr), keyEquivalent: "")
+        toggleAsrItem.target = self
+        menu.addItem(toggleAsrItem)
 
         toggleScreenItem = NSMenuItem(title: "Screen + AX Ring (F5)", action: #selector(onToggleScreen), keyEquivalent: "")
         toggleScreenItem.target = self
@@ -761,7 +787,7 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         stopAudioDaemon()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pttBin)
-        proc.arguments = ["--ring"]
+        proc.arguments = ["--ring", "--no-spawn-asr"]
         if let fh = openLogHandle("agy-ptt.log") {
             proc.standardOutput = fh
             proc.standardError = fh
@@ -788,6 +814,63 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
             p.terminate()
         }
         audioProc = nil
+    }
+
+    private func hasLocalSherpaModel() -> Bool {
+        let fm = FileManager.default
+        let libCandidates = [
+            homeDir + "/.local/share/agy-sense/sherpa-onnx/lib",
+            "/opt/homebrew/lib",
+            "/usr/local/lib",
+        ]
+        let hasLib = libCandidates.contains { dir in
+            fm.fileExists(atPath: dir + "/libsherpa-onnx-c-api.dylib") &&
+                fm.fileExists(atPath: dir + "/libonnxruntime.dylib")
+        }
+        guard hasLib else { return false }
+        let sense = homeDir + "/.local/share/agy-sense/models/sense-voice-int8/model.int8.onnx"
+        let para = homeDir + "/.local/share/agy-sense/models/paraformer-zh-small/model.int8.onnx"
+        return fm.fileExists(atPath: sense) || fm.fileExists(atPath: para)
+    }
+
+    private func countTranscriptSegments() -> Int {
+        let path = audioDataDir + "/transcripts.jsonl"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return 0 }
+        return text.split(separator: "\n", omittingEmptySubsequences: true).count
+    }
+
+    private func startAsrDaemon() {
+        guard audioEnabled, warmAsrEnabled, hasLocalSherpaModel(),
+              FileManager.default.isExecutableFile(atPath: pttBin) else { return }
+        stopAsrDaemon()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pttBin)
+        proc.arguments = ["--asr-daemon"]
+        if let fh = openLogHandle("agy-asr.log") {
+            proc.standardOutput = fh
+            proc.standardError = fh
+        }
+        proc.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                guard let self, !self.isQuitting, self.audioEnabled, self.warmAsrEnabled, self.hasLocalSherpaModel() else { return }
+                if self.asrProc?.isRunning != true {
+                    self.startAsrDaemon()
+                }
+            }
+        }
+        do {
+            try proc.run()
+            asrProc = proc
+        } catch {
+            fputs("Failed to launch agy-ptt --asr-daemon: \(error)\n", stderr)
+        }
+    }
+
+    private func stopAsrDaemon() {
+        if let p = asrProc, p.isRunning {
+            p.terminate()
+        }
+        asrProc = nil
     }
 
     private func startScreenDaemon() {
@@ -855,6 +938,12 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         } else if (pausedNow || !micOK || !axOK) && audioProc?.isRunning == true {
             stopAudioDaemon()
         }
+        let hasAsrModel = hasLocalSherpaModel()
+        if audioEnabled && warmAsrEnabled && hasAsrModel && asrProc?.isRunning != true {
+            startAsrDaemon()
+        } else if (!audioEnabled || !warmAsrEnabled || !hasAsrModel) && asrProc?.isRunning == true {
+            stopAsrDaemon()
+        }
         if screenEnabled && screenOK && screenProc?.isRunning != true {
             startScreenDaemon()
         } else if !screenOK && screenProc?.isRunning == true {
@@ -914,6 +1003,20 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
             saState, saChunks, saMB
         )
 
+        let asrAlive = asrProc?.isRunning == true
+        if !hasAsrModel {
+            asrStatsItem.title = "  ASR:      not installed (optional)"
+        } else if !audioEnabled || !warmAsrEnabled {
+            asrStatsItem.title = "  ASR:      OFF"
+        } else if screenPaused {
+            asrStatsItem.title = asrAlive ? "  ASR:      PAUSED (warm)" : "  ASR:      PAUSED"
+        } else if asrAlive {
+            let segs = countTranscriptSegments()
+            asrStatsItem.title = "  ASR:      ON (warm, \(segs) segs)"
+        } else {
+            asrStatsItem.title = "  ASR:      WAIT"
+        }
+
         let (sChunks, sMB) = dirStats(screenDataDir + "/ring", ext: ".mp4")
         let sState = !screenAlive ? "OFF" : (screenPaused ? "PAUSED" : "ON")
         screenStatsItem.title = String(
@@ -937,6 +1040,8 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
         toggleAudioItem.title = "Audio Ring (\(currentHotkey.label))"
         toggleAudioItem.state = audioEnabled ? .on : .off
         toggleSysAudioItem.state = systemAudioEnabled ? .on : .off
+        toggleAsrItem.isEnabled = hasAsrModel
+        toggleAsrItem.state = (warmAsrEnabled && hasAsrModel) ? .on : .off
         toggleScreenItem.state = screenEnabled ? .on : .off
     }
 
@@ -1077,7 +1182,23 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onToggleAudio() {
         audioEnabled.toggle()
-        if audioEnabled { startAudioDaemon() } else { stopAudioDaemon() }
+        if audioEnabled {
+            startAudioDaemon()
+            if warmAsrEnabled { startAsrDaemon() }
+        } else {
+            stopAudioDaemon()
+            stopAsrDaemon()
+        }
+        updateUI()
+    }
+
+    @objc private func onToggleAsr() {
+        warmAsrEnabled.toggle()
+        if warmAsrEnabled && audioEnabled {
+            startAsrDaemon()
+        } else {
+            stopAsrDaemon()
+        }
         updateUI()
     }
 
@@ -1103,7 +1224,10 @@ final class AgySenseAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onRestartDaemons() {
-        if audioEnabled { startAudioDaemon() }
+        if audioEnabled {
+            startAudioDaemon()
+            if warmAsrEnabled { startAsrDaemon() }
+        }
         if screenEnabled { startScreenDaemon() }
         updateUI()
     }

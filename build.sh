@@ -13,7 +13,8 @@ if [ -f "${ROOT}/app/AppIcon.icns" ]; then
 fi
 
 echo "Building AgySense menu-bar supervisor..."
-swiftc -O -target arm64-apple-macos14.0 "${ROOT}/app/AgySenseApp.swift" \
+swiftc -O -target arm64-apple-macos14.0 \
+  "${ROOT}/app/AgySenseApp.swift" \
   -o "${MACOS_DIR}/AgySense" \
   -framework AppKit \
   -framework AVFoundation \
@@ -22,7 +23,12 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/app/AgySenseApp.swift" \
   -framework ServiceManagement
 
 echo "Building agy-ptt..."
-swiftc -O -target arm64-apple-macos14.0 "${ROOT}/audio/main.swift" \
+TMP_OBJ="$(mktemp -t agy-sherpa-bridge).o"
+trap 'rm -f "${TMP_OBJ}"' EXIT
+clang -O2 -target arm64-apple-macos14.0 -c "${ROOT}/audio/sherpa_bridge.c" -o "${TMP_OBJ}"
+swiftc -O -target arm64-apple-macos14.0 \
+  -import-objc-header "${ROOT}/audio/sherpa_bridge.h" \
+  "${ROOT}/audio/main.swift" "${TMP_OBJ}" \
   -o "${MACOS_DIR}/agy-ptt" \
   -framework AVFoundation \
   -framework AppKit \
@@ -47,23 +53,32 @@ swiftc -O -target arm64-apple-macos14.0 "${ROOT}/screen/main.swift" \
 
 # Prefer a stable local Code Signing identity (e.g., "AgySense Dev") so macOS TCC
 # never drops Microphone / Screen Recording / Accessibility permissions on rebuild!
-SIGN_IDENTITY="${AGY_SIGN_IDENTITY:-AgySense Dev}"
-if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${SIGN_IDENTITY}\""; then
-  echo "Signing with stable certificate: ${SIGN_IDENTITY}"
-  codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
-else
-  echo "Warning: No '${SIGN_IDENTITY}' code-signing cert found; using ad-hoc signing (TCC permissions reset on rebuild)."
-  echo "         Run ./scripts/setup-signing-cert.sh once to keep permissions permanently across rebuilds."
-  codesign --force --deep --sign - "${APP_BUNDLE}" 2>/dev/null || true
+if [ "${AGY_SKIP_SIGN:-0}" != "1" ]; then
+  SIGN_IDENTITY="${AGY_SIGN_IDENTITY:-AgySense Dev}"
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"${SIGN_IDENTITY}\""; then
+    echo "Signing with stable certificate: ${SIGN_IDENTITY}"
+    codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+  else
+    echo "Warning: No '${SIGN_IDENTITY}' code-signing cert found; using ad-hoc signing (TCC permissions reset on rebuild)."
+    echo "         Run ./scripts/setup-signing-cert.sh once to keep permissions permanently across rebuilds."
+    codesign --force --deep --sign - "${APP_BUNDLE}" 2>/dev/null || true
+  fi
 fi
 
-ln -sf "${MACOS_DIR}/agy-ptt" "${BIN_DIR}/agy-ptt"
-ln -sf "${MACOS_DIR}/agy-screen" "${BIN_DIR}/agy-screen"
+if [ "${AGY_SKIP_SYMLINKS:-0}" != "1" ]; then
+  ln -sf "${MACOS_DIR}/agy-ptt" "${BIN_DIR}/agy-ptt"
+  ln -sf "${MACOS_DIR}/agy-screen" "${BIN_DIR}/agy-screen"
+fi
+
+if [ -x "${ROOT}/sticker/build.sh" ]; then
+  "${ROOT}/sticker/build.sh"
+fi
 
 echo ""
 echo "Built: ${APP_BUNDLE}"
 echo "CLI symlinks:"
-echo "  ${BIN_DIR}/agy-ptt    -> ${MACOS_DIR}/agy-ptt"
-echo "  ${BIN_DIR}/agy-screen -> ${MACOS_DIR}/agy-screen"
+echo "  ${BIN_DIR}/agy-ptt     -> ${MACOS_DIR}/agy-ptt"
+echo "  ${BIN_DIR}/agy-screen  -> ${MACOS_DIR}/agy-screen"
+echo "  ${BIN_DIR}/agy-sticker -> ${ROOT}/sticker/bin/agy-sticker"
 echo ""
 echo "Launch with: open \"${APP_BUNDLE}\""

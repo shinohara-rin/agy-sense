@@ -16,5 +16,7 @@ views/
 /AgySense.app/
 /agy-ptt
 /agy-screen
+/agy-sticker
+/sticker/bin/
 .DS_Store
 *.dSYM/

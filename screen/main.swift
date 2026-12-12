@@ -1934,14 +1934,18 @@ func lookupAudioTimeBounds(audioPath: String) -> (Double, Double)? {
     let targetName = (audioPath as NSString).lastPathComponent
     let senseAudio = defaultSenseRootDir() + "/audio"
     let legacyPtt = FileManager.default.homeDirectoryForCurrentUser.path + "/Desktop/agy-ptt"
-    let metaFiles = [
+    var metaFiles = [
         senseAudio + "/clips/meta.jsonl",
         senseAudio + "/clips/clips-meta.jsonl",
         senseAudio + "/inbox.jsonl",
-        legacyPtt + "/clips/meta.jsonl",
-        legacyPtt + "/clips/clips-meta.jsonl",
-        legacyPtt + "/inbox.jsonl",
     ]
+    if audioPath.hasPrefix(legacyPtt) {
+        metaFiles += [
+            legacyPtt + "/clips/meta.jsonl",
+            legacyPtt + "/clips/clips-meta.jsonl",
+            legacyPtt + "/inbox.jsonl",
+        ]
+    }
     for mf in metaFiles {
         guard let text = try? String(contentsOfFile: mf, encoding: .utf8) else { continue }
         for line in text.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
